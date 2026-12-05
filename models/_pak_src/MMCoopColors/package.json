@@ -1,0 +1,12 @@
+{
+  "name": "MMCoopColors",
+  "version": "1.0.0",
+  "description": "Per-player colored Link models for local Majora's Mask co-op",
+  "main": "index.js",
+  "author": "mm-coop",
+  "license": "GPL-3.0",
+  "core": "MajorasMask",
+  "modloader64_deps": {
+    "MajorasMask": "https://github.com/hylian-modding/Core-MajorasMask.git"
+  }
+}

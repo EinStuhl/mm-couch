@@ -1,0 +1,1926 @@
+diff --git a/include/fast/backends/gfx_opengl.h b/include/fast/backends/gfx_opengl.h
+index af24c702..036b97d0 100644
+--- a/include/fast/backends/gfx_opengl.h
++++ b/include/fast/backends/gfx_opengl.h
+@@ -30,8 +30,8 @@ struct ShaderProgram {
+     uint8_t numInputs;
+     bool usedTextures[SHADER_MAX_TEXTURES];
+     uint8_t numFloats;
+-    GLint attribLocations[16];
+-    uint8_t attribSizes[16];
++    GLint attribLocations[20];
++    uint8_t attribSizes[20];
+     uint8_t numAttribs;
+     GLint frameCountLocation;
+     GLint noiseScaleLocation;
+@@ -39,6 +39,21 @@ struct ShaderProgram {
+     GLint texture_width_location;
+     GLint texture_height_location;
+     GLint texture_filtering_location;
++    GLint sceneLightDirLocation;
++    GLint sceneLightColorLocation;
++    GLint sceneLightAmtLocation;
++    GLint shadowMapLocation;
++    GLint shadowStrengthLocation;
++    GLint rainLocation;
++    GLint lightningLocation;
++    GLint eyeLocation;
++    GLint horizonLocation;
++    GLint aerialLocation;
++    GLint pointPosLocation;
++    GLint pointColLocation;
++    GLint pointCountLocation;
++    GLint casterLocation;
++    GLint casterCountLocation;
+ };
+ 
+ struct FramebufferOGL {
+@@ -102,6 +117,17 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
+     void DeleteTexture(uint32_t texId) override;
+     void SetTextureFilter(FilteringMode mode) override;
+     FilteringMode GetTextureFilter() override;
++    void SetSceneLight(float dirX, float dirY, float dirZ, float r, float g, float b, float strength,
++                       float reflect) override;
++    bool BeginShadowMap() override;
++    void EndShadowMap() override;
++    void SetShadowStrength(float strength) override;
++    void SetWeather(float rain) override;
++    void SetAtmosphere(float eyeX, float eyeY, float eyeZ, float horizonR, float horizonG, float horizonB,
++                       float aerial) override;
++    void SetLightning(float flash) override;
++    void SetPointLights(int count, const float* posRadius, const float* rgba) override;
++    void SetLightCasters(int count, const float* xyzHeight) override;
+     void SetSrgbMode() override;
+     ImTextureID GetTextureById(int id) override;
+ 
+@@ -133,6 +159,32 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
+     size_t mCurrentFrameBuffer = 0;
+     float mCurrentNoiseScale = 0.0f;
+     FilteringMode mCurrentFilterMode = FILTER_THREE_POINT;
++    float mSceneLightDir[3] = { 0.0f, 0.0f, 1.0f };
++    float mSceneLightColor[3] = { 1.0f, 1.0f, 1.0f };
++    float mSceneLightStrength = 0.0f;
++    float mSceneLightReflect = 0.0f;
++    float mShadowStrength = 0.0f;
++    float mRain = 0.0f;
++    float mLightning = 0.0f;
++    float mEye[3] = { 0.0f, 0.0f, 0.0f };
++    float mHorizon[3] = { 0.5f, 0.6f, 0.7f };
++    float mAerial = 0.0f;
++    int mPointCount = 0;
++    float mPointPos[32] = {};
++    float mPointCol[32] = {};
++    int mCasterCount = 0;
++    float mCaster[24] = {};
++    bool mDrawingShadow = false;
++    bool mShadowReady = false;
++    GLuint mShadowFbo = 0;
++    GLuint mShadowTex = 0;
++    GLuint mShadowProgram = 0;
++    GLint mShadowPosLocation = -1;
++    int mViewport[4] = { 0, 0, 0, 0 };
++    bool mViewportValid = false;
++    static constexpr int SHADOW_SIZE = 2048;
++    void EnsureShadowTarget();
++    void DrawShadowBatch(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris);
+ 
+     GLint mMaxMsaaLevel = 1;
+     GLuint mPixelDepthRb = 0;
+diff --git a/include/fast/backends/gfx_rendering_api.h b/include/fast/backends/gfx_rendering_api.h
+index 3eb09961..db1d4cb1 100644
+--- a/include/fast/backends/gfx_rendering_api.h
++++ b/include/fast/backends/gfx_rendering_api.h
+@@ -79,6 +79,49 @@ class GfxRenderingAPI {
+     virtual void SetSrgbMode() = 0;
+     virtual ImTextureID GetTextureById(int id) = 0;
+     virtual void SetCurrentPrimDepth(float depth) = 0;
++    // View-space light for the texture depth pass. strength 0 leaves the draw unchanged.
++    virtual void SetSceneLight(float dirX, float dirY, float dirZ, float r, float g, float b, float strength,
++                               float reflect) {
++    }
++    // Depth pass from the sun. False means the map is not usable and the caller should skip the walk.
++    virtual bool BeginShadowMap() {
++        return false;
++    }
++    virtual void EndShadowMap() {
++    }
++    virtual void SetShadowStrength(float strength) {
++        (void)strength;
++    }
++    // 0 is dry. 1 is a full rainstorm.
++    virtual void SetWeather(float rain) {
++        (void)rain;
++    }
++    // 0 is quiet. 1 is the peak of a lightning strike.
++    virtual void SetLightning(float flash) {
++        (void)flash;
++    }
++    // Outdoor aerial haze. aerial is 0 in caves and underwater, where vanilla fog stays.
++    virtual void SetAtmosphere(float eyeX, float eyeY, float eyeZ, float horizonR, float horizonG, float horizonB,
++                               float aerial) {
++        (void)eyeX;
++        (void)eyeY;
++        (void)eyeZ;
++        (void)horizonR;
++        (void)horizonG;
++        (void)horizonB;
++        (void)aerial;
++    }
++    // Local fires. posRadius is count*4 (x,y,z,radius). rgba is count*4. count 0 clears them.
++    virtual void SetPointLights(int count, const float* posRadius, const float* rgba) {
++        (void)count;
++        (void)posRadius;
++        (void)rgba;
++    }
++    // People standing in a fire's light. xyz is the feet, w is the height.
++    virtual void SetLightCasters(int count, const float* xyzHeight) {
++        (void)count;
++        (void)xyzHeight;
++    }
+ 
+   protected:
+     int8_t mCurrentDepthTest = 0;
+diff --git a/include/fast/interpreter.h b/include/fast/interpreter.h
+index 4c6a705c..ab0da719 100644
+--- a/include/fast/interpreter.h
++++ b/include/fast/interpreter.h
+@@ -217,6 +217,12 @@ struct RGBA {
+ struct LoadedVertex {
+     float x, y, z, w;
+     float u, v;
++    // Sun shadow-map window position. sz > 1 means this vertex is not in the map.
++    float sx, sy, sz;
++    // World up-facing amount. -1 means this vertex has no surface normal.
++    float up;
++    // World position. Rain rings and aerial haze use this so they stay a real size on the ground.
++    float wx, wy, wz;
+     struct RGBA color;
+     uint8_t clip_rej;
+ };
+@@ -416,6 +422,10 @@ class Interpreter {
+ 
+     // private: TODO make these private
+     void Flush();
++    void UploadSceneLight();
++    bool BuildSunMatrix();
++    void ApplySunProjection();
++    void StoreShadowCoord(LoadedVertex* dest, float objX, float objY, float objZ);
+     ShaderProgram* LookupOrCreateShaderProgram(uint64_t id0, uint64_t id1);
+     ColorCombiner* LookupOrCreateColorCombiner(const ColorCombinerKey& key);
+     void ShaderCacheClear();
+@@ -524,8 +534,20 @@ class Interpreter {
+     uintptr_t mGfxFrameBuffer{};
+ 
+     unsigned int mMsaaLevel = 1;
++    bool mSceneLighting = true;
++    bool mSunShadows = true;
++    bool mShadowPass = false;
++    bool mSunActive = false;
++    float mSunStrength = 0.0f;
++    float mSunElev = -1.0f;
++    float mSunP[4][4] = {};
++    // Modelview stack without frame-interpolation replacements. The shadow map and the
++    // shadow UVs both read this, so an in-between frame cannot rebuild an empty map.
++    float mShadowMv[11][4][4] = {};
++    int mShadowMvSize = 1;
++    size_t mShadowTris = 0;
+     bool mDroppedFrame{};
+-    float* mBufVbo; // 3 vertices in a triangle and 32 floats per vtx
++    float* mBufVbo; // 3 vertices in a triangle and 48 floats per vtx
+     size_t mBufVboLen{};
+     size_t mBufVboNumTris{};
+     GfxWindowBackend* mWapi = nullptr;
+diff --git a/include/fast/lus_gbi.h b/include/fast/lus_gbi.h
+index 77bdf8be..2d7b1993 100644
+--- a/include/fast/lus_gbi.h
++++ b/include/fast/lus_gbi.h
+@@ -211,6 +211,7 @@ constexpr int8_t RDP_G_SETTILESIZE_LERP = OPCODE(0x4a);
+  */
+ #define G_EX_INVERT_CULLING 0x00000001
+ #define G_EX_ALWAYS_EXECUTE_BRANCH 0x00000002
++#define G_EX_NO_SHADOW 0x00000004
+ 
+ /*
+  * G_SETIMG fmt: set image formats
+diff --git a/include/libultraship/libultra/gbi.h b/include/libultraship/libultra/gbi.h
+index 6beda75f..4918ebfa 100644
+--- a/include/libultraship/libultra/gbi.h
++++ b/include/libultraship/libultra/gbi.h
+@@ -378,6 +378,7 @@
+  */
+ #define G_EX_INVERT_CULLING 0x00000001
+ #define G_EX_ALWAYS_EXECUTE_BRANCH 0x00000002
++#define G_EX_NO_SHADOW 0x00000004
+ 
+ /* Need these defined for Sprite Microcode */
+ #ifdef _LANGUAGE_ASSEMBLY
+diff --git a/include/ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h b/include/ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h
+index 33f9a664..a6209b83 100644
+--- a/include/ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h
++++ b/include/ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h
+@@ -86,5 +86,6 @@ class ConnectedPhysicalDeviceManager {
+     std::unordered_map<int32_t, SDL_GameController*> mConnectedSDLGamepads;
+     std::unordered_map<int32_t, std::string> mConnectedSDLGamepadNames;
+     std::unordered_map<uint8_t, std::unordered_set<int32_t>> mIgnoredInstanceIds;
++    uint32_t mNextEmptyDeviceCheck = 0;
+ };
+ } // namespace Ship
+diff --git a/src/fast/backends/gfx_opengl.cpp b/src/fast/backends/gfx_opengl.cpp
+index ad9b1dde..f7e93d27 100644
+--- a/src/fast/backends/gfx_opengl.cpp
++++ b/src/fast/backends/gfx_opengl.cpp
+@@ -4,6 +4,7 @@
+ #include <stdint.h>
+ #include <stdbool.h>
+ #include <stdio.h>
++#include <cstring>
+ 
+ #include <map>
+ #include <unordered_map>
+@@ -64,6 +65,43 @@ void GfxRenderingAPIOGL::SetUniforms(ShaderProgram* prg) const {
+ void GfxRenderingAPIOGL::SetPerDrawUniforms() {
+     glUniform1f(mCurrentShaderProgram->prim_depth_location, mCurrentPrimDepth);
+ 
++    if (mCurrentShaderProgram->sceneLightDirLocation >= 0) {
++        glUniform3fv(mCurrentShaderProgram->sceneLightDirLocation, 1, mSceneLightDir);
++        glUniform3fv(mCurrentShaderProgram->sceneLightColorLocation, 1, mSceneLightColor);
++        float amt[2] = { mSceneLightStrength, mSceneLightReflect };
++        glUniform2fv(mCurrentShaderProgram->sceneLightAmtLocation, 1, amt);
++    }
++
++    if (mCurrentShaderProgram->shadowStrengthLocation >= 0) {
++        glUniform1f(mCurrentShaderProgram->shadowStrengthLocation, mDrawingShadow ? 0.0f : mShadowStrength);
++    }
++    if (mCurrentShaderProgram->rainLocation >= 0) {
++        glUniform1f(mCurrentShaderProgram->rainLocation, mDrawingShadow ? 0.0f : mRain);
++    }
++    if (mCurrentShaderProgram->lightningLocation >= 0) {
++        glUniform1f(mCurrentShaderProgram->lightningLocation, mDrawingShadow ? 0.0f : mLightning);
++    }
++    if (mCurrentShaderProgram->aerialLocation >= 0) {
++        glUniform3fv(mCurrentShaderProgram->eyeLocation, 1, mEye);
++        glUniform3fv(mCurrentShaderProgram->horizonLocation, 1, mHorizon);
++        glUniform1f(mCurrentShaderProgram->aerialLocation, mDrawingShadow ? 0.0f : mAerial);
++    }
++    if (mCurrentShaderProgram->pointCountLocation >= 0) {
++        int count = mDrawingShadow ? 0 : mPointCount;
++        glUniform1i(mCurrentShaderProgram->pointCountLocation, count);
++        if (count > 0) {
++            glUniform4fv(mCurrentShaderProgram->pointPosLocation, count, mPointPos);
++            glUniform4fv(mCurrentShaderProgram->pointColLocation, count, mPointCol);
++        }
++    }
++    if (mCurrentShaderProgram->casterCountLocation >= 0) {
++        int casters = mDrawingShadow ? 0 : mCasterCount;
++        glUniform1i(mCurrentShaderProgram->casterCountLocation, casters);
++        if (casters > 0) {
++            glUniform4fv(mCurrentShaderProgram->casterLocation, casters, mCaster);
++        }
++    }
++
+     if (mCurrentShaderProgram->usedTextures[0] || mCurrentShaderProgram->usedTextures[1]) {
+         GLint filtering[2] = { textures[mCurrentTextureIds[0]].filtering, textures[mCurrentTextureIds[1]].filtering };
+         glUniform1iv(mCurrentShaderProgram->texture_filtering_location, 2, filtering);
+@@ -491,6 +529,18 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
+         ++cnt;
+     }
+ 
++    prg->attribLocations[cnt] = glGetAttribLocation(shader_program, "aShadow");
++    prg->attribSizes[cnt] = 3;
++    ++cnt;
++
++    prg->attribLocations[cnt] = glGetAttribLocation(shader_program, "aUp");
++    prg->attribSizes[cnt] = 1;
++    ++cnt;
++
++    prg->attribLocations[cnt] = glGetAttribLocation(shader_program, "aWorld");
++    prg->attribSizes[cnt] = 3;
++    ++cnt;
++
+     prg->openglProgramId = shader_program;
+     prg->numInputs = cc_features.numInputs;
+     prg->usedTextures[0] = cc_features.usedTextures[0];
+@@ -508,6 +558,21 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
+     prg->texture_width_location = glGetUniformLocation(shader_program, "texture_width");
+     prg->texture_height_location = glGetUniformLocation(shader_program, "texture_height");
+     prg->texture_filtering_location = glGetUniformLocation(shader_program, "texture_filtering");
++    prg->sceneLightDirLocation = glGetUniformLocation(shader_program, "uSceneLightDir");
++    prg->sceneLightColorLocation = glGetUniformLocation(shader_program, "uSceneLightColor");
++    prg->sceneLightAmtLocation = glGetUniformLocation(shader_program, "uSceneLightAmt");
++    prg->shadowMapLocation = glGetUniformLocation(shader_program, "uShadowMap");
++    prg->shadowStrengthLocation = glGetUniformLocation(shader_program, "uShadowStrength");
++    prg->rainLocation = glGetUniformLocation(shader_program, "uRain");
++    prg->lightningLocation = glGetUniformLocation(shader_program, "uLightning");
++    prg->eyeLocation = glGetUniformLocation(shader_program, "uEye");
++    prg->horizonLocation = glGetUniformLocation(shader_program, "uHorizon");
++    prg->aerialLocation = glGetUniformLocation(shader_program, "uAerial");
++    prg->pointPosLocation = glGetUniformLocation(shader_program, "uPointPos");
++    prg->pointColLocation = glGetUniformLocation(shader_program, "uPointCol");
++    prg->pointCountLocation = glGetUniformLocation(shader_program, "uPointCount");
++    prg->casterLocation = glGetUniformLocation(shader_program, "uCaster");
++    prg->casterCountLocation = glGetUniformLocation(shader_program, "uCasterCount");
+ 
+     LoadShader(prg);
+ 
+@@ -535,6 +600,9 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
+         GLint sampler_location = glGetUniformLocation(shader_program, "uTexBlend1");
+         glUniform1i(sampler_location, 5);
+     }
++    if (prg->shadowMapLocation >= 0) {
++        glUniform1i(prg->shadowMapLocation, 7);
++    }
+ 
+     return prg;
+ }
+@@ -631,6 +699,11 @@ void GfxRenderingAPIOGL::SetZmodeDecal(bool zmode_decal) {
+ }
+ 
+ void GfxRenderingAPIOGL::SetViewport(int x, int y, int width, int height) {
++    mViewport[0] = x;
++    mViewport[1] = y;
++    mViewport[2] = width;
++    mViewport[3] = height;
++    mViewportValid = true;
+     glViewport(x, y, width, height);
+ }
+ 
+@@ -651,6 +724,10 @@ void GfxRenderingAPIOGL::SetUseAlpha(bool use_alpha) {
+ }
+ 
+ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
++    if (mDrawingShadow) {
++        DrawShadowBatch(buf_vbo, buf_vbo_len, buf_vbo_num_tris);
++        return;
++    }
+     if (mCurrentDepthTest != mLastDepthTest || mCurrentDepthMask != mLastDepthMask) {
+         mLastDepthTest = mCurrentDepthTest;
+         mLastDepthMask = mCurrentDepthMask;
+@@ -1004,7 +1081,36 @@ void GfxRenderingAPIOGL::ReadFramebufferToCPU(int fb_id, uint32_t width, uint32_
+     // GL_RGBA + GL_UNSIGNED_SHORT_5_5_5_1 writes 4 separate u16 components per pixel
+     // (8 bytes) on some drivers (NVIDIA), not the packed 2 bytes the spec implies.
+     // Reading as RGBA8 and converting matches the DX11 path's approach.
+-    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[fb_id].fbo);
++    const FramebufferOGL& src = mFrameBuffers[fb_id];
++    GLuint readFbo = src.fbo;
++    // A smaller request is a scaled picture of the whole buffer, not a corner crop.
++    // The grass color read asks for this so a 4K frame is not copied back in full.
++    if (src.width > width || src.height > height) {
++        static GLuint scaleFbo = 0;
++        static GLuint scaleTex = 0;
++        static uint32_t scaleW = 0;
++        static uint32_t scaleH = 0;
++        if (scaleFbo == 0) {
++            glGenFramebuffers(1, &scaleFbo);
++            glGenTextures(1, &scaleTex);
++        }
++        if (scaleW != width || scaleH != height) {
++            glBindTexture(GL_TEXTURE_2D, scaleTex);
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++            glBindFramebuffer(GL_FRAMEBUFFER, scaleFbo);
++            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, scaleTex, 0);
++            scaleW = width;
++            scaleH = height;
++        }
++        glBindFramebuffer(GL_READ_FRAMEBUFFER, src.fbo);
++        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, scaleFbo);
++        glBlitFramebuffer(0, 0, src.width, src.height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
++        readFbo = scaleFbo;
++    }
++
++    glBindFramebuffer(GL_FRAMEBUFFER, readFbo);
+ 
+     std::vector<uint8_t> rgba8(width * height * 4);
+     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba8.data());
+@@ -1094,6 +1200,260 @@ void GfxRenderingAPIOGL::SetTextureFilter(FilteringMode mode) {
+     mCurrentFilterMode = mode;
+ }
+ 
++void GfxRenderingAPIOGL::EnsureShadowTarget() {
++    if (mShadowFbo != 0) {
++        return;
++    }
++
++    GLuint previousFbo = 0;
++    if (mCurrentFrameBuffer < mFrameBuffers.size()) {
++        previousFbo = mFrameBuffers[mCurrentFrameBuffer].fbo;
++    }
++
++    int unit = mLastActiveTexture >= 0 ? mLastActiveTexture : 0;
++    glActiveTexture(GL_TEXTURE7);
++    glGenTextures(1, &mShadowTex);
++    glBindTexture(GL_TEXTURE_2D, mShadowTex);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, SHADOW_SIZE, SHADOW_SIZE, 0, GL_DEPTH_COMPONENT,
++                 GL_UNSIGNED_INT, nullptr);
++    // Blending depth texels and then comparing them makes a surface flip in and out of its own shadow every frame.
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
++    const float border[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
++    glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
++
++    glGenFramebuffers(1, &mShadowFbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, mShadowFbo);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, mShadowTex, 0);
++    glDrawBuffer(GL_NONE);
++    glReadBuffer(GL_NONE);
++    mShadowReady = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++    glBindFramebuffer(GL_FRAMEBUFFER, previousFbo);
++
++    // Depth only. The color shaders stay on the main pass so this draw does not sample the map it is writing.
++    const char* vs = "#version 110\n"
++                     "attribute vec4 aVtxPos;\n"
++                     "void main(){ gl_Position = aVtxPos; }\n";
++    const char* fs = "#version 130\n"
++                     "void main(){}\n";
++    GLuint vertex = glCreateShader(GL_VERTEX_SHADER);
++    GLuint fragment = glCreateShader(GL_FRAGMENT_SHADER);
++    glShaderSource(vertex, 1, &vs, nullptr);
++    glShaderSource(fragment, 1, &fs, nullptr);
++    glCompileShader(vertex);
++    glCompileShader(fragment);
++    mShadowProgram = glCreateProgram();
++    glAttachShader(mShadowProgram, vertex);
++    glAttachShader(mShadowProgram, fragment);
++    glLinkProgram(mShadowProgram);
++    glDeleteShader(vertex);
++    glDeleteShader(fragment);
++    mShadowPosLocation = glGetAttribLocation(mShadowProgram, "aVtxPos");
++    GLint linked = 0;
++    glGetProgramiv(mShadowProgram, GL_LINK_STATUS, &linked);
++    if (!linked || mShadowPosLocation < 0) {
++        mShadowReady = false;
++    }
++
++    glActiveTexture(GL_TEXTURE0 + unit);
++}
++
++void GfxRenderingAPIOGL::DrawShadowBatch(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
++    if (buf_vbo_num_tris == 0 || mShadowProgram == 0) {
++        return;
++    }
++    size_t floatsPerVertex = buf_vbo_len / (buf_vbo_num_tris * 3);
++    if (floatsPerVertex < 4) {
++        return;
++    }
++
++    if (mCurrentShaderProgram != nullptr) {
++        for (unsigned int i = 0; i < mCurrentShaderProgram->numAttribs; i++) {
++            if (mCurrentShaderProgram->attribLocations[i] >= 0) {
++                glDisableVertexAttribArray(mCurrentShaderProgram->attribLocations[i]);
++            }
++        }
++    }
++
++    glUseProgram(mShadowProgram);
++    glEnableVertexAttribArray(mShadowPosLocation);
++    glVertexAttribPointer(mShadowPosLocation, 4, GL_FLOAT, GL_FALSE, floatsPerVertex * sizeof(float), (void*)0);
++
++    glBindFramebuffer(GL_FRAMEBUFFER, mShadowFbo);
++    glViewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
++    glDisable(GL_SCISSOR_TEST);
++    glDisable(GL_BLEND);
++    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
++    glEnable(GL_DEPTH_TEST);
++    glDepthMask(GL_TRUE);
++    glDepthFunc(GL_LESS);
++    // Depth clamp is on for the game view. Left on here, a triangle that crosses the
++    // light's near plane is smeared across the map at depth 0 and the whole scene reads as shadowed.
++#ifndef USE_OPENGLES
++    glDisable(GL_DEPTH_CLAMP);
++#endif
++    glEnable(GL_POLYGON_OFFSET_FILL);
++    // Push casters off the surface they sit on. A small offset leaves the ground shadowing itself in a strobe.
++    glPolygonOffset(2.0f, 48.0f);
++
++    glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);
++    glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);
++
++    glDisableVertexAttribArray(mShadowPosLocation);
++#ifndef USE_OPENGLES
++    glEnable(GL_DEPTH_CLAMP);
++#endif
++    GLuint gameFbo = 0;
++    if (mCurrentFrameBuffer < mFrameBuffers.size()) {
++        gameFbo = mFrameBuffers[mCurrentFrameBuffer].fbo;
++    }
++    glBindFramebuffer(GL_FRAMEBUFFER, gameFbo);
++    if (mViewportValid) {
++        glViewport(mViewport[0], mViewport[1], mViewport[2], mViewport[3]);
++    }
++    if (mLastScissorEnabled == 1) {
++        glEnable(GL_SCISSOR_TEST);
++    } else {
++        glDisable(GL_SCISSOR_TEST);
++    }
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    if (mLastBlendEnabled == 1) {
++        glEnable(GL_BLEND);
++    } else {
++        glDisable(GL_BLEND);
++    }
++    // The next color draw reapplies depth and polygon offset from the interpreter cache.
++    mLastDepthTest = -1;
++    mLastDepthMask = -1;
++    mLastZmodeDecal = -1;
++    mLastLoadedShader = nullptr;
++    if (mCurrentShaderProgram != nullptr) {
++        glUseProgram(mCurrentShaderProgram->openglProgramId);
++        VertexArraySetAttribs(mCurrentShaderProgram);
++        mLastLoadedShader = mCurrentShaderProgram;
++    }
++}
++
++bool GfxRenderingAPIOGL::BeginShadowMap() {
++    EnsureShadowTarget();
++    if (!mShadowReady) {
++        return false;
++    }
++
++    GLuint previousFbo = 0;
++    if (mCurrentFrameBuffer < mFrameBuffers.size()) {
++        previousFbo = mFrameBuffers[mCurrentFrameBuffer].fbo;
++    }
++    glBindFramebuffer(GL_FRAMEBUFFER, mShadowFbo);
++    glViewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
++    // ClearFramebuffer turns the scissor test back on, and the box it leaves is the HUD
++    // or the letterbox. A scissored clear does not touch the rest of this 2048 map, which
++    // stays at depth 0. Caster triangles then fail the depth test, the shader treats depth
++    // 0 as "not a shadow", and the sun blinks off. Turning the HUD on changes that box,
++    // so the shadow moves with it.
++    GLint scissorBox[4] = { 0, 0, 0, 0 };
++    glGetIntegerv(GL_SCISSOR_BOX, scissorBox);
++    GLboolean scissorWasOn = glIsEnabled(GL_SCISSOR_TEST);
++    static int shadowClearLogs = 0;
++    if (shadowClearLogs < 4) {
++        shadowClearLogs++;
++        SPDLOG_INFO("[shadow] clearing full {} map, scissor was {} box {} {} {} {}", SHADOW_SIZE,
++                    scissorWasOn ? 1 : 0, scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
++    }
++    glDisable(GL_SCISSOR_TEST);
++    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
++    glDepthMask(GL_TRUE);
++    glClearDepth(1.0);
++    glClear(GL_DEPTH_BUFFER_BIT);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    if (mLastScissorEnabled == 1) {
++        glEnable(GL_SCISSOR_TEST);
++    }
++    glBindFramebuffer(GL_FRAMEBUFFER, previousFbo);
++    if (mViewportValid) {
++        glViewport(mViewport[0], mViewport[1], mViewport[2], mViewport[3]);
++    }
++    mDrawingShadow = true;
++    return true;
++}
++
++void GfxRenderingAPIOGL::EndShadowMap() {
++    mDrawingShadow = false;
++}
++
++void GfxRenderingAPIOGL::SetWeather(float rain) {
++    mRain = rain;
++}
++
++void GfxRenderingAPIOGL::SetLightning(float flash) {
++    mLightning = flash;
++}
++
++void GfxRenderingAPIOGL::SetAtmosphere(float eyeX, float eyeY, float eyeZ, float horizonR, float horizonG,
++                                       float horizonB, float aerial) {
++    mEye[0] = eyeX;
++    mEye[1] = eyeY;
++    mEye[2] = eyeZ;
++    mHorizon[0] = horizonR;
++    mHorizon[1] = horizonG;
++    mHorizon[2] = horizonB;
++    mAerial = aerial;
++}
++
++void GfxRenderingAPIOGL::SetShadowStrength(float strength) {
++    mShadowStrength = strength;
++    if (strength > 0.0f && mShadowTex != 0) {
++        int unit = mLastActiveTexture >= 0 ? mLastActiveTexture : 0;
++        glActiveTexture(GL_TEXTURE7);
++        glBindTexture(GL_TEXTURE_2D, mShadowTex);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glActiveTexture(GL_TEXTURE0 + unit);
++    }
++}
++
++void GfxRenderingAPIOGL::SetLightCasters(int count, const float* xyzHeight) {
++    if (count < 0) {
++        count = 0;
++    }
++    if (count > 6) {
++        count = 6;
++    }
++    mCasterCount = count;
++    if (count > 0 && xyzHeight != nullptr) {
++        memcpy(mCaster, xyzHeight, sizeof(float) * count * 4);
++    }
++}
++
++void GfxRenderingAPIOGL::SetPointLights(int count, const float* posRadius, const float* rgba) {
++    if (count < 0) {
++        count = 0;
++    }
++    if (count > 8) {
++        count = 8;
++    }
++    mPointCount = count;
++    if (count > 0 && posRadius != nullptr && rgba != nullptr) {
++        memcpy(mPointPos, posRadius, sizeof(float) * count * 4);
++        memcpy(mPointCol, rgba, sizeof(float) * count * 4);
++    }
++}
++
++void GfxRenderingAPIOGL::SetSceneLight(float dirX, float dirY, float dirZ, float r, float g, float b, float strength,
++                                       float reflect) {
++    mSceneLightDir[0] = dirX;
++    mSceneLightDir[1] = dirY;
++    mSceneLightDir[2] = dirZ;
++    mSceneLightColor[0] = r;
++    mSceneLightColor[1] = g;
++    mSceneLightColor[2] = b;
++    mSceneLightStrength = strength;
++    mSceneLightReflect = reflect;
++}
++
+ FilteringMode GfxRenderingAPIOGL::GetTextureFilter() {
+     return mCurrentFilterMode;
+ }
+diff --git a/src/fast/interpreter.cpp b/src/fast/interpreter.cpp
+index 01883c8b..ac1b263f 100644
+--- a/src/fast/interpreter.cpp
++++ b/src/fast/interpreter.cpp
+@@ -116,7 +116,7 @@ constexpr size_t MAX_TRI_BUFFER = 256;
+ Interpreter::Interpreter() {
+     mRsp = new RSP();
+     mRdp = new RDP();
+-    mBufVbo = new float[MAX_TRI_BUFFER * (32 * 3)];
++    mBufVbo = new float[MAX_TRI_BUFFER * (64 * 3)];
+ }
+ 
+ Interpreter::~Interpreter() {
+@@ -134,8 +134,357 @@ void GfxSetInstance(std::shared_ptr<Interpreter> gfx) {
+ // N64 prim_depth is 15-bit (0 near, 0x7FFF far).
+ static constexpr float N64_PRIM_DEPTH_MAX = 32767.0f;
+ 
++static float sRainAmount = 0.0f;
++static float sLightningAmount = 0.0f;
++static float sEye[3] = { 0.0f, 0.0f, 0.0f };
++static float sHorizon[3] = { 0.5f, 0.6f, 0.7f };
++static float sAerial = 0.0f;
++static int sPointCount = 0;
++static float sPointPos[32] = {};
++static float sPointCol[32] = {};
++static int sCasterCount = 0;
++static float sCaster[24] = {};
++
++extern "C" void gfx_set_point_lights(int count, const float* posRadius, const float* rgba) {
++    if (count < 0) {
++        count = 0;
++    }
++    if (count > 8) {
++        count = 8;
++    }
++    sPointCount = count;
++    if (count > 0 && posRadius != nullptr && rgba != nullptr) {
++        memcpy(sPointPos, posRadius, sizeof(float) * count * 4);
++        memcpy(sPointCol, rgba, sizeof(float) * count * 4);
++    }
++}
++
++extern "C" void gfx_set_light_casters(int count, const float* xyzHeight) {
++    if (count < 0) {
++        count = 0;
++    }
++    if (count > 6) {
++        count = 6;
++    }
++    sCasterCount = count;
++    if (count > 0 && xyzHeight != nullptr) {
++        memcpy(sCaster, xyzHeight, sizeof(float) * count * 4);
++    }
++}
++
++void Interpreter::UploadSceneLight() {
++    float dir[3] = { 0.0f, 0.0f, 1.0f };
++    float col[3] = { 1.0f, 1.0f, 1.0f };
++    float strength = 0.0f;
++    float reflect = 0.0f;
++
++    if ((mRsp->geometry_mode & G_LIGHTING) && mRsp->current_num_lights > 1 &&
++        mRsp->modelview_matrix_stack_size > 0) {
++        const float (*mv)[4] = mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1];
++        float bestScore = 0.0f;
++        bool found = false;
++
++        for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
++            const F3DLight& light = mRsp->current_lights[i];
++            float cr = light.l.col[0] / 255.0f;
++            float cg = light.l.col[1] / 255.0f;
++            float cb = light.l.col[2] / 255.0f;
++            float luma = cr * 0.299f + cg * 0.587f + cb * 0.114f;
++            if (luma < 0.02f) {
++                continue;
++            }
++
++            float vdir[3];
++            float score = luma;
++            bool positional = (mRsp->geometry_mode & G_LIGHTING_POSITIONAL) && light.p.unk3 != 0;
++            if (positional) {
++                vdir[0] = light.p.pos[0] - mv[3][0];
++                vdir[1] = light.p.pos[1] - mv[3][1];
++                vdir[2] = light.p.pos[2] - mv[3][2];
++                float dist = sqrtf(vdir[0] * vdir[0] + vdir[1] * vdir[1] + vdir[2] * vdir[2]);
++                if (dist < 1.0f) {
++                    dist = 1.0f;
++                }
++                float distf = floorf(dist);
++                float attenuation = (distf * light.p.unk7 * 2.0f + distf * distf * light.p.unkE / 8.0f) / 65535.0f + 1.0f;
++                score = luma / attenuation;
++                if (score < 0.05f) {
++                    continue;
++                }
++            } else {
++                float modelDir[3] = { mRsp->current_lights_coeffs[i][0], mRsp->current_lights_coeffs[i][1],
++                                      mRsp->current_lights_coeffs[i][2] };
++                if (mRsp->lights_changed) {
++                    CalculateNormalDir(&light.l, modelDir);
++                }
++                vdir[0] = modelDir[0] * mv[0][0] + modelDir[1] * mv[1][0] + modelDir[2] * mv[2][0];
++                vdir[1] = modelDir[0] * mv[0][1] + modelDir[1] * mv[1][1] + modelDir[2] * mv[2][1];
++                vdir[2] = modelDir[0] * mv[0][2] + modelDir[1] * mv[1][2] + modelDir[2] * mv[2][2];
++            }
++
++            if (score > bestScore) {
++                bestScore = score;
++                dir[0] = vdir[0];
++                dir[1] = vdir[1];
++                dir[2] = vdir[2];
++                col[0] = cr;
++                col[1] = cg;
++                col[2] = cb;
++                found = true;
++            }
++        }
++
++        if (found) {
++            float len = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
++            if (len > 0.001f) {
++                dir[0] /= len;
++                dir[1] /= len;
++                dir[2] /= len;
++                // OpenGL looks down -Z. Flip so a light in front of the camera lights camera-facing surfaces.
++                dir[2] = -dir[2];
++                if (mSceneLighting) {
++                    strength = 0.7f;
++                    if (mRsp->geometry_mode & G_TEXTURE_GEN) {
++                        reflect = 0.32f;
++                    }
++                }
++            }
++        }
++    }
++
++    mRapi->SetSceneLight(dir[0], dir[1], dir[2], col[0], col[1], col[2], strength, reflect);
++    mRapi->SetPointLights(sPointCount, sPointPos, sPointCol);
++    mRapi->SetLightCasters(sCasterCount, sCaster);
++    mRapi->SetWeather(sRainAmount);
++    mRapi->SetLightning(sLightningAmount);
++    mRapi->SetAtmosphere(sEye[0], sEye[1], sEye[2], sHorizon[0], sHorizon[1], sHorizon[2], sAerial);
++}
++
++extern "C" void gfx_set_weather(float rain) {
++    if (rain < 0.0f) {
++        rain = 0.0f;
++    } else if (rain > 1.0f) {
++        rain = 1.0f;
++    }
++    sRainAmount = rain;
++}
++
++extern "C" void gfx_set_lightning(float flash) {
++    if (flash < 0.0f) {
++        flash = 0.0f;
++    } else if (flash > 1.0f) {
++        flash = 1.0f;
++    }
++    sLightningAmount = flash;
++}
++
++extern "C" void gfx_set_atmosphere(float eyeX, float eyeY, float eyeZ, float horizonR, float horizonG, float horizonB,
++                                   float aerial) {
++    sEye[0] = eyeX;
++    sEye[1] = eyeY;
++    sEye[2] = eyeZ;
++    sHorizon[0] = horizonR < 0.0f ? 0.0f : (horizonR > 1.0f ? 1.0f : horizonR);
++    sHorizon[1] = horizonG < 0.0f ? 0.0f : (horizonG > 1.0f ? 1.0f : horizonG);
++    sHorizon[2] = horizonB < 0.0f ? 0.0f : (horizonB > 1.0f ? 1.0f : horizonB);
++    sAerial = aerial > 0.5f ? 1.0f : 0.0f;
++}
++
++using SunShadowQuery = bool (*)(float dir[3], float focus[3], float* extent);
++static SunShadowQuery sSunShadowQuery = nullptr;
++extern "C" void gfx_set_sun_shadow_query(bool (*fn)(float dir[3], float focus[3], float* extent)) {
++    sSunShadowQuery = fn;
++}
++
++static void IdentMatrix(float m[4][4]) {
++    memset(m, 0, sizeof(float) * 16);
++    m[0][0] = m[1][1] = m[2][2] = m[3][3] = 1.0f;
++}
++
++bool Interpreter::BuildSunMatrix() {
++    mSunElev = -1.0f;
++    mSunStrength = 0.0f;
++    if (sSunShadowQuery == nullptr) {
++        return false;
++    }
++    float dir[3];
++    float focus[3];
++    float extent = 1800.0f;
++    if (!sSunShadowQuery(dir, focus, &extent) || extent < 400.0f) {
++        return false;
++    }
++    float len = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
++    // The query already returns a unit vector. Requiring len >= 1 rejects it whenever
++    // the rebuilt length rounds to 0.999, which depends on the sun angle, so the whole
++    // shadow drops out as the clock moves and drops out faster when time is sped up.
++    if (len < 0.5f) {
++        return false;
++    }
++    dir[0] /= len;
++    dir[1] /= len;
++    dir[2] /= len;
++    mSunElev = dir[1];
++    // Below the horizon there is nothing to cast. Above it, fade the shadow out as the
++    // sun sets instead of switching the whole map off. Hold the light at ~25 degrees so
++    // a low sun cannot skim the ground and paint the scene black.
++    const float fadeLow = 0.04f;
++    const float fadeHigh = 0.42f;
++    if (dir[1] <= fadeLow) {
++        mSunStrength = 0.0f;
++        return false;
++    }
++    if (dir[1] < fadeHigh) {
++        mSunStrength = (dir[1] - fadeLow) / (fadeHigh - fadeLow);
++        float xz = sqrtf(dir[0] * dir[0] + dir[2] * dir[2]);
++        float wantXz = sqrtf(1.0f - fadeHigh * fadeHigh);
++        if (xz > 0.0001f) {
++            dir[0] = dir[0] / xz * wantXz;
++            dir[2] = dir[2] / xz * wantXz;
++        } else {
++            dir[0] = wantXz;
++            dir[2] = 0.0f;
++        }
++        dir[1] = fadeHigh;
++    } else {
++        mSunStrength = 1.0f;
++    }
++
++    const float dist = 2500.0f;
++    float xEye = focus[0] + dir[0] * dist;
++    float yEye = focus[1] + dir[1] * dist;
++    float zEye = focus[2] + dir[2] * dist;
++    float xAt = focus[0];
++    float yAt = focus[1];
++    float zAt = focus[2];
++    float xUp = 0.0f;
++    float yUp = 1.0f;
++    float zUp = 0.0f;
++    if (fabsf(dir[1]) > 0.95f) {
++        xUp = 0.0f;
++        yUp = 0.0f;
++        zUp = 1.0f;
++    }
++
++    float view[4][4];
++    IdentMatrix(view);
++    float xLook = xAt - xEye;
++    float yLook = yAt - yEye;
++    float zLook = zAt - zEye;
++    float lookLen = -1.0f / sqrtf(xLook * xLook + yLook * yLook + zLook * zLook);
++    xLook *= lookLen;
++    yLook *= lookLen;
++    zLook *= lookLen;
++
++    float xRight = yUp * zLook - zUp * yLook;
++    float yRight = zUp * xLook - xUp * zLook;
++    float zRight = xUp * yLook - yUp * xLook;
++    float rightLen = 1.0f / sqrtf(xRight * xRight + yRight * yRight + zRight * zRight);
++    xRight *= rightLen;
++    yRight *= rightLen;
++    zRight *= rightLen;
++
++    xUp = yLook * zRight - zLook * yRight;
++    yUp = zLook * xRight - xLook * zRight;
++    zUp = xLook * yRight - yLook * xRight;
++    float upLen = 1.0f / sqrtf(xUp * xUp + yUp * yUp + zUp * zUp);
++    xUp *= upLen;
++    yUp *= upLen;
++    zUp *= upLen;
++
++    view[0][0] = xRight;
++    view[1][0] = yRight;
++    view[2][0] = zRight;
++    view[3][0] = -(xEye * xRight + yEye * yRight + zEye * zRight);
++    view[0][1] = xUp;
++    view[1][1] = yUp;
++    view[2][1] = zUp;
++    view[3][1] = -(xEye * xUp + yEye * yUp + zEye * zUp);
++    view[0][2] = xLook;
++    view[1][2] = yLook;
++    view[2][2] = zLook;
++    view[3][2] = -(xEye * xLook + yEye * yLook + zEye * zLook);
++    // Snap the light camera to shadow-map pixels so the shadows don't shimmer as Link walks.
++    const float texel = (extent * 2.0f) / 2048.0f;
++    float lightX = xEye * xRight + yEye * yRight + zEye * zRight;
++    float lightY = xEye * xUp + yEye * yUp + zEye * zUp;
++    float snappedX = floorf(lightX / texel + 0.5f) * texel;
++    float snappedY = floorf(lightY / texel + 0.5f) * texel;
++    float shiftX = snappedX - lightX;
++    float shiftY = snappedY - lightY;
++    xEye += shiftX * xRight + shiftY * xUp;
++    yEye += shiftX * yRight + shiftY * yUp;
++    zEye += shiftX * zRight + shiftY * zUp;
++
++    view[3][0] = -(xEye * xRight + yEye * yRight + zEye * zRight);
++    view[3][1] = -(xEye * xUp + yEye * yUp + zEye * zUp);
++    view[3][2] = -(xEye * xLook + yEye * yLook + zEye * zLook);
++    view[0][3] = 0.0f;
++    view[1][3] = 0.0f;
++    view[2][3] = 0.0f;
++    view[3][3] = 1.0f;
++
++    const float nearPlane = 200.0f;
++    const float farPlane = 6200.0f;
++    float ortho[4][4];
++    IdentMatrix(ortho);
++    ortho[0][0] = 2.0f / (extent * 2.0f);
++    ortho[1][1] = 2.0f / (extent * 2.0f);
++    ortho[2][2] = -2.0f / (farPlane - nearPlane);
++    ortho[3][2] = -(farPlane + nearPlane) / (farPlane - nearPlane);
++    ortho[3][3] = 1.0f;
++
++    MatrixMul(mSunP, view, ortho);
++    return true;
++}
++
++void Interpreter::ApplySunProjection() {
++    if (!mShadowPass || !mSunActive) {
++        return;
++    }
++    memcpy(mRsp->P_matrix, mSunP, sizeof(mSunP));
++    if (mRsp->modelview_matrix_stack_size > 0) {
++        MatrixMul(mRsp->MP_matrix, mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1], mRsp->P_matrix);
++    }
++}
++
++void Interpreter::StoreShadowCoord(LoadedVertex* dest, float objX, float objY, float objZ) {
++    dest->sx = 0.0f;
++    dest->sy = 0.0f;
++    dest->sz = 2.0f;
++    dest->up = -1.0f;
++    if (!mSunActive || mShadowMvSize <= 0 || (mRsp->geometry_mode & G_LIGHTING) == 0) {
++        return;
++    }
++
++    float (*mv)[4] = mShadowMv[mShadowMvSize - 1];
++    float wx = objX * mv[0][0] + objY * mv[1][0] + objZ * mv[2][0] + mv[3][0];
++    float wy = objX * mv[0][1] + objY * mv[1][1] + objZ * mv[2][1] + mv[3][1];
++    float wz = objX * mv[0][2] + objY * mv[1][2] + objZ * mv[2][2] + mv[3][2];
++
++    float sx = wx * mSunP[0][0] + wy * mSunP[1][0] + wz * mSunP[2][0] + mSunP[3][0];
++    float sy = wx * mSunP[0][1] + wy * mSunP[1][1] + wz * mSunP[2][1] + mSunP[3][1];
++    float sz = wx * mSunP[0][2] + wy * mSunP[1][2] + wz * mSunP[2][2] + mSunP[3][2];
++    float sw = wx * mSunP[0][3] + wy * mSunP[1][3] + wz * mSunP[2][3] + mSunP[3][3];
++    if (sw < 0.001f) {
++        return;
++    }
++
++    GfxClipParameters clip = mRapi->GetClipParameters();
++    float y = clip.invertY ? -sy : sy;
++    float z = sz;
++    if (clip.z_is_from_0_to_1) {
++        z = (sz + sw) / 2.0f;
++    }
++    dest->sx = (sx / sw) * 0.5f + 0.5f;
++    dest->sy = (y / sw) * 0.5f + 0.5f;
++    dest->sz = (z / sw) * 0.5f + 0.5f;
++}
++
+ void Interpreter::Flush() {
+     if (mBufVboLen > 0) {
++        if (mShadowPass) {
++            mShadowTris += mBufVboNumTris;
++        }
++        UploadSceneLight();
+         mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
+         mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
+         mBufVboLen = 0;
+@@ -1490,31 +1839,40 @@ void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
+ }
+ 
+ void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
+-    float matrix[4][4];
+-
+-    if (auto it = mCurMtxReplacements->find((Mtx*)addr); it != mCurMtxReplacements->end()) {
+-        for (int i = 0; i < 4; i++) {
+-            for (int j = 0; j < 4; j++) {
+-                float v = it->second.mf[i][j];
+-                int as_int = (int)(v * 65536.0f);
+-                matrix[i][j] = as_int * (1.0f / 65536.0f);
+-            }
+-        }
+-    } else {
++    float raw[4][4];
+ #ifndef GBI_FLOATS
+-        // Original GBI where fixed point matrices are used
+-        for (int i = 0; i < 4; i++) {
+-            for (int j = 0; j < 4; j += 2) {
+-                int32_t int_part = addr[i * 2 + j / 2];
+-                uint32_t frac_part = addr[8 + i * 2 + j / 2];
+-                matrix[i][j] = (int32_t)((int_part & 0xffff0000) | (frac_part >> 16)) / 65536.0f;
+-                matrix[i][j + 1] = (int32_t)((int_part << 16) | (frac_part & 0xffff)) / 65536.0f;
+-            }
++    // Original GBI where fixed point matrices are used
++    for (int i = 0; i < 4; i++) {
++        for (int j = 0; j < 4; j += 2) {
++            int32_t int_part = addr[i * 2 + j / 2];
++            uint32_t frac_part = addr[8 + i * 2 + j / 2];
++            raw[i][j] = (int32_t)((int_part & 0xffff0000) | (frac_part >> 16)) / 65536.0f;
++            raw[i][j + 1] = (int32_t)((int_part << 16) | (frac_part & 0xffff)) / 65536.0f;
+         }
++    }
+ #else
+-        // For a modified GBI where fixed point values are replaced with floats
+-        memcpy(matrix, addr, sizeof(matrix));
++    // For a modified GBI where fixed point values are replaced with floats
++    memcpy(raw, addr, sizeof(raw));
+ #endif
++
++    float matrix[4][4];
++    // The shadow map is rebuilt for every interpolated subframe. A half-lerped modelview
++    // against the live light frustum clips the casters, the map stays empty, and that
++    // subframe is drawn fully lit. Keep the display-list matrix for the shadow.
++    if (!mShadowPass) {
++        if (auto it = mCurMtxReplacements->find((Mtx*)addr); it != mCurMtxReplacements->end()) {
++            for (int i = 0; i < 4; i++) {
++                for (int j = 0; j < 4; j++) {
++                    float v = it->second.mf[i][j];
++                    int as_int = (int)(v * 65536.0f);
++                    matrix[i][j] = as_int * (1.0f / 65536.0f);
++                }
++            }
++        } else {
++            memcpy(matrix, raw, sizeof(raw));
++        }
++    } else {
++        memcpy(matrix, raw, sizeof(raw));
+     }
+ 
+     const int8_t mtx_projection = get_attr(MTX_PROJECTION);
+@@ -1541,9 +1899,22 @@ void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
+             MatrixMul(mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1], matrix,
+                       mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1]);
+         }
++        if ((parameters & mtx_push) && mShadowMvSize > 0 && mShadowMvSize < 11) {
++            ++mShadowMvSize;
++            memcpy(mShadowMv[mShadowMvSize - 1], mShadowMv[mShadowMvSize - 2], sizeof(raw));
++        }
++        if (parameters & mtx_load) {
++            if (mShadowMvSize == 0) {
++                ++mShadowMvSize;
++            }
++            memcpy(mShadowMv[mShadowMvSize - 1], raw, sizeof(raw));
++        } else if (mShadowMvSize > 0) {
++            MatrixMul(mShadowMv[mShadowMvSize - 1], raw, mShadowMv[mShadowMvSize - 1]);
++        }
+         mRsp->lights_changed = 1;
+     }
+     MatrixMul(mRsp->MP_matrix, mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1], mRsp->P_matrix);
++    ApplySunProjection();
+ }
+ 
+ void Interpreter::GfxSpPopMatrix(uint32_t count) {
+@@ -1555,8 +1926,12 @@ void Interpreter::GfxSpPopMatrix(uint32_t count) {
+                           mRsp->P_matrix);
+             }
+         }
++        if (mShadowMvSize > 0) {
++            --mShadowMvSize;
++        }
+     }
+     mRsp->lights_changed = true;
++    ApplySunProjection();
+ }
+ 
+ float Interpreter::AdjXForAspectRatio(float x) const {
+@@ -1611,7 +1986,19 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
+             world_pos[2] = v->ob[0] * mtx[0][2] + v->ob[1] * mtx[1][2] + v->ob[2] * mtx[2][2] + mtx[3][2];
+         }
+ 
+-        x = AdjXForAspectRatio(x);
++        if (!mShadowPass) {
++            x = AdjXForAspectRatio(x);
++        }
++        StoreShadowCoord(d, v->ob[0], v->ob[1], v->ob[2]);
++        d->wx = 0.0f;
++        d->wy = 0.0f;
++        d->wz = 0.0f;
++        if (mRsp->modelview_matrix_stack_size > 0) {
++            float (*mv)[4] = mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1];
++            d->wx = v->ob[0] * mv[0][0] + v->ob[1] * mv[1][0] + v->ob[2] * mv[2][0] + mv[3][0];
++            d->wy = v->ob[0] * mv[0][1] + v->ob[1] * mv[1][1] + v->ob[2] * mv[2][1] + mv[3][1];
++            d->wz = v->ob[0] * mv[0][2] + v->ob[1] * mv[1][2] + v->ob[2] * mv[2][2] + mv[3][2];
++        }
+ 
+         short U = v->tc[0] * mRsp->texture_scaling_factor.s >> 16;
+         short V = v->tc[1] * mRsp->texture_scaling_factor.t >> 16;
+@@ -1719,10 +2106,29 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
+                 U = (int32_t)(dotx * mRsp->texture_scaling_factor.s);
+                 V = (int32_t)(doty * mRsp->texture_scaling_factor.t);
+             }
++            if (mRsp->modelview_matrix_stack_size > 0) {
++                float (*mv)[4] = mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1];
++                float nx = vn->n[0];
++                float ny = vn->n[1];
++                float nz = vn->n[2];
++                float wx = nx * mv[0][0] + ny * mv[1][0] + nz * mv[2][0];
++                float wy = nx * mv[0][1] + ny * mv[1][1] + nz * mv[2][1];
++                float wz = nx * mv[0][2] + ny * mv[1][2] + nz * mv[2][2];
++                float nlen = sqrtf(wx * wx + wy * wy + wz * wz);
++                d->up = nlen > 0.001f ? wy / nlen : 0.0f;
++            }
+         } else {
+             d->color.r = v->cn[0];
+             d->color.g = v->cn[1];
+             d->color.b = v->cn[2];
++            d->up = 0.0f;
++        }
++
++        // Skybox vertices carry this flag. The value stays above the world range so clouds can use height.
++        if (v->flag == 0xBEEF) {
++            d->up = 4.0f + (float)v->ob[1] / 64.0f;
++            d->sx = (float)v->ob[0] / 64.0f;
++            d->sy = (float)v->ob[2] / 64.0f;
+         }
+ 
+         d->u = U;
+@@ -1796,6 +2202,19 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
+         return;
+     }
+ 
++    if (mShadowPass) {
++        // The HUD is drawn after the world and often keeps the world's lighting on.
++        // G_EX_NO_SHADOW is set at the start of the interface so those screen-space
++        // triangles cannot land in the shadow map. A viewport-size test used to try
++        // to do this, and it also threw out world triangles whenever the HUD changed
++        // the biggest viewport seen so far.
++        if ((mRsp->extra_geometry_mode & G_EX_NO_SHADOW) != 0 || is_rect ||
++            (mRsp->geometry_mode & G_LIGHTING) == 0 || (mRsp->geometry_mode & G_ZBUFFER) == 0 ||
++            (mRdp->other_mode_l & ZMODE_DEC) == ZMODE_DEC || v1->w <= 0.0f || v2->w <= 0.0f || v3->w <= 0.0f) {
++            return;
++        }
++    }
++
+     const uint32_t cull_both = get_attr(CULL_BOTH);
+     const uint32_t cull_front = get_attr(CULL_FRONT);
+     const uint32_t cull_back = get_attr(CULL_BACK);
+@@ -1855,7 +2274,11 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
+         mRenderingState.decal_mode = zmode_decal;
+     }
+ 
+-    if (mRdp->viewport_or_scissor_changed) {
++    // The HUD resizes the viewport and the scissor. Applying that during the shadow
++    // pass punches the interface shape into the sun map.
++    if (mShadowPass) {
++        mRdp->viewport_or_scissor_changed = false;
++    } else if (mRdp->viewport_or_scissor_changed) {
+         if (memcmp(&mRdp->viewport, &mRenderingState.viewport, sizeof(mRdp->viewport)) != 0) {
+             Flush();
+             mRapi->SetViewport(mRdp->viewport.x, mRdp->viewport.y, mRdp->viewport.width, mRdp->viewport.height);
+@@ -2273,6 +2696,14 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
+             }
+         }
+ 
++        mBufVbo[mBufVboLen++] = v_arr[i]->sx;
++        mBufVbo[mBufVboLen++] = v_arr[i]->sy;
++        mBufVbo[mBufVboLen++] = v_arr[i]->sz;
++        mBufVbo[mBufVboLen++] = v_arr[i]->up;
++        mBufVbo[mBufVboLen++] = v_arr[i]->wx;
++        mBufVbo[mBufVboLen++] = v_arr[i]->wy;
++        mBufVbo[mBufVboLen++] = v_arr[i]->wz;
++
+         // struct RGBA *color = &v_arr[i]->color;
+         // mBufVbo[mBufVboLen++] = color->r / 255.0f;
+         // mBufVbo[mBufVboLen++] = color->g / 255.0f;
+@@ -2851,21 +3282,41 @@ void Interpreter::GfxDrawRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_
+     ul->y = ulyf;
+     ul->z = -1.0f;
+     ul->w = 1.0f;
++    ul->sz = 2.0f;
++    ul->up = -2.0f;
++    ul->wx = 0.0f;
++    ul->wy = 0.0f;
++    ul->wz = 0.0f;
+ 
+     ll->x = ulxf;
+     ll->y = lryf;
+     ll->z = -1.0f;
+     ll->w = 1.0f;
++    ll->sz = 2.0f;
++    ll->up = -2.0f;
++    ll->wx = 0.0f;
++    ll->wy = 0.0f;
++    ll->wz = 0.0f;
+ 
+     lr->x = lrxf;
+     lr->y = lryf;
+     lr->z = -1.0f;
+     lr->w = 1.0f;
++    lr->sz = 2.0f;
++    lr->up = -2.0f;
++    lr->wx = 0.0f;
++    lr->wy = 0.0f;
++    lr->wz = 0.0f;
+ 
+     ur->x = lrxf;
+     ur->y = ulyf;
+     ur->z = -1.0f;
+     ur->w = 1.0f;
++    ur->sz = 2.0f;
++    ur->up = -2.0f;
++    ur->wx = 0.0f;
++    ur->wy = 0.0f;
++    ur->wz = 0.0f;
+ 
+     // The coordinates for texture rectangle shall bypass the viewport setting
+     struct XYWidthHeight default_viewport;
+@@ -3718,6 +4169,10 @@ bool gfx_dl_handler_common(F3DGfx** cmd0) {
+     F3DGfx* cmd = *cmd0;
+     F3DGfx* subGFX = (F3DGfx*)gfx->SegAddr(cmd->words.w1);
+     if (C0(16, 1) == 0) {
++        // A list marked no-shadow is scenery that should not be walked again for the sun.
++        if (gfx->mShadowPass && (gfx->mRsp->extra_geometry_mode & G_EX_NO_SHADOW) != 0) {
++            return false;
++        }
+         // Push return address
+         if (subGFX != nullptr) {
+             g_exec_stack.call(*cmd0, subGFX);
+@@ -3763,6 +4218,9 @@ bool gfx_dl_index_handler(F3DGfx** cmd0) {
+ 
+     F3DGfx* subGFX = (F3DGfx*)gfx->SegAddr(segAddr);
+     if (C0(16, 1) == 0) {
++        if (gfx->mShadowPass && (gfx->mRsp->extra_geometry_mode & G_EX_NO_SHADOW) != 0) {
++            return false;
++        }
+         // Push return address
+         if (subGFX != nullptr) {
+             g_exec_stack.call((*cmd0), subGFX);
+@@ -4132,6 +4590,9 @@ bool gfx_set_timg_otr_filepath_handler_custom(F3DGfx** cmd0) {
+ bool gfx_set_fb_handler_custom(F3DGfx** cmd0) {
+     F3DGfx* cmd = *cmd0;
+     Interpreter* gfx = mInstance.lock().get();
++    if (gfx->mShadowPass) {
++        return false;
++    }
+     gfx->Flush();
+ 
+     if (cmd->words.w1) {
+@@ -4148,6 +4609,9 @@ bool gfx_set_fb_handler_custom(F3DGfx** cmd0) {
+ 
+ bool gfx_reset_fb_handler_custom(F3DGfx** cmd0) {
+     Interpreter* gfx = mInstance.lock().get();
++    if (gfx->mShadowPass) {
++        return false;
++    }
+     gfx->Flush();
+     gfx->mFbActive = false;
+     gfx->mActiveFrameBuffer = gfx->mFrameBuffers.end();
+@@ -4164,6 +4628,9 @@ bool gfx_reset_fb_handler_custom(F3DGfx** cmd0) {
+ bool gfx_copy_fb_handler_custom(F3DGfx** cmd0) {
+     Interpreter* gfx = mInstance.lock().get();
+     F3DGfx* cmd = *cmd0;
++    if (gfx->mShadowPass) {
++        return false;
++    }
+     bool* hasCopiedPtr = (bool*)cmd->words.w1;
+ 
+     gfx->Flush();
+@@ -4173,6 +4640,10 @@ bool gfx_copy_fb_handler_custom(F3DGfx** cmd0) {
+ 
+ bool gfx_read_fb_handler_custom(F3DGfx** cmd0) {
+     Interpreter* gfx = mInstance.lock().get();
++    if (gfx->mShadowPass) {
++        ++(*cmd0);
++        return false;
++    }
+     F3DGfx* cmd = *cmd0;
+ 
+     int32_t width, height;
+@@ -4940,6 +5411,7 @@ void Interpreter::SpReset() {
+         mShaderStack.pop();
+     }
+     mRsp->modelview_matrix_stack_size = 1;
++    mShadowMvSize = 1;
+     mRsp->current_num_lights = 2;
+     mRsp->lights_changed = true;
+     mRsp->lookat[0].dir[0] = 0;
+@@ -5107,6 +5579,10 @@ void Interpreter::RunGuiOnly() {
+     mRapi->UpdateFramebufferParameters(0, mGfxCurrentWindowDimensions.width, mGfxCurrentWindowDimensions.height, 1,
+                                        false, true, true, !mRendersToFb);
+     mRapi->StartFrame();
++    mSceneLighting =
++        Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger("gEnhancements.Graphics.SceneLighting", 0) !=
++        0;
++    mRapi->SetShadowStrength(0.0f);
+     mRapi->StartDrawToFramebuffer(mRendersToFb ? mGameFb : 0, (float)mCurDimensions.height / mNativeDimensions.height);
+     mRapi->ClearFramebuffer(true, true);
+     mRdp->viewport_or_scissor_changed = true;
+@@ -5149,12 +5625,52 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
+     mRapi->UpdateFramebufferParameters(0, mGfxCurrentWindowDimensions.width, mGfxCurrentWindowDimensions.height, 1,
+                                        false, true, true, !mRendersToFb);
+     mRapi->StartFrame();
++    mSceneLighting =
++        Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger("gEnhancements.Graphics.SceneLighting", 0) !=
++        0;
++    mSunShadows =
++        Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger("gEnhancements.Graphics.SunShadows", 1) != 0;
++    mSunActive = mSunShadows && BuildSunMatrix();
++    mRapi->SetShadowStrength(0.0f);
+     mRapi->StartDrawToFramebuffer(mRendersToFb ? mGameFb : 0, (float)mCurDimensions.height / mNativeDimensions.height);
+     mRapi->ClearFramebuffer(true, true);
+     mRdp->viewport_or_scissor_changed = true;
+     mRenderingState.viewport = {};
+     mRenderingState.scissor = {};
+ 
++    mShadowTris = 0;
++    if (mSunActive && commands != nullptr) {
++        mRsp->extra_geometry_mode &= ~static_cast<uint32_t>(G_EX_NO_SHADOW);
++        mShadowPass = true;
++        if (mRapi->BeginShadowMap()) {
++            ApplySunProjection();
++            g_exec_stack.start((F3DGfx*)commands);
++            while (!g_exec_stack.cmd_stack.empty()) {
++                gfx_step();
++            }
++            Flush();
++            mRapi->EndShadowMap();
++        } else {
++            mSunActive = false;
++        }
++        mShadowPass = false;
++        SpReset();
++        mRdp->viewport_or_scissor_changed = true;
++        mRenderingState.viewport = {};
++        mRenderingState.scissor = {};
++    }
++    mRapi->SetShadowStrength(mSunActive ? mSunStrength : 0.0f);
++
++    static uint32_t shadowLog = 0;
++    if ((shadowLog++ % 60) == 0) {
++        SPDLOG_INFO("[shadow] sun={} strength={:.2f} elev={:.2f} tris={} interp={} mats={}", mSunActive ? 1 : 0,
++                    mSunActive ? mSunStrength : 0.0f, mSunElev, mShadowTris, mtx_replacements.empty() ? 0 : 1,
++                    mtx_replacements.size());
++        if (mSunActive && mShadowTris == 0) {
++            SPDLOG_WARN("[shadow] sun is on but the shadow pass drew no triangles");
++        }
++    }
++
+     auto dbg = mGfxDebugger;
+     g_exec_stack.start((F3DGfx*)commands);
+     while (!g_exec_stack.cmd_stack.empty()) {
+diff --git a/src/fast/shaders/opengl/default.shader.glsl b/src/fast/shaders/opengl/default.shader.glsl
+index 1fe86aa8..e9fcbaa3 100644
+--- a/src/fast/shaders/opengl/default.shader.glsl
++++ b/src/fast/shaders/opengl/default.shader.glsl
+@@ -49,6 +49,18 @@
+         @end
+     @end
+ 
++    @{attr} vec3 aShadow;
++    @{out} vec3 vShadow;
++    @{update_floats(3)}
++
++    @{attr} float aUp;
++    @{out} float vUp;
++    @{update_floats(1)}
++
++    @{attr} vec3 aWorld;
++    @{out} vec3 vWorld;
++    @{update_floats(3)}
++
+     void main() {
+         @for(i in 0..2)
+             @if(o_textures[i])
+@@ -73,6 +85,9 @@
+         @for(i in 0..o_inputs)
+             vInput@{i + 1} = aInput@{i + 1};
+         @end
++        vShadow = aShadow;
++        vUp = aUp;
++        vWorld = aWorld;
+         gl_Position = aVtxPos;
+         @if(opengles)
+             gl_Position.z *= 0.3f;
+@@ -120,6 +135,25 @@
+ 
+     uniform int frame_count;
+     uniform float noise_scale;
++    uniform vec3 uSceneLightDir;
++    uniform vec3 uSceneLightColor;
++    uniform vec2 uSceneLightAmt;
++    uniform sampler2D uShadowMap;
++    uniform float uShadowStrength;
++    uniform float uRain;
++    uniform float uLightning;
++    uniform vec3 uEye;
++    uniform vec3 uHorizon;
++    uniform float uAerial;
++    uniform vec4 uPointPos[8];
++    uniform vec4 uPointCol[8];
++    uniform int uPointCount;
++    uniform vec4 uCaster[6];
++    uniform int uCasterCount;
++
++    @{attr} vec3 vShadow;
++    @{attr} float vUp;
++    @{attr} vec3 vWorld;
+ 
+     @if(o_prim_depth)
+     uniform float prim_depth;
+@@ -137,6 +171,97 @@
+         return fract(sin(random) * 143758.5453);
+     }
+ 
++    float puddleNoise(vec2 p) {
++        vec2 cell = floor(p);
++        vec2 blend = fract(p);
++        blend = blend * blend * (3.0 - 2.0 * blend);
++        float a = fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453);
++        float b = fract(sin(dot(cell + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);
++        float c = fract(sin(dot(cell + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
++        float d = fract(sin(dot(cell + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
++        return mix(mix(a, b, blend.x), mix(c, d, blend.x), blend.y);
++    }
++
++    float rainHash(vec2 p) {
++        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
++        p3 += dot(p3, p3.yzx + 33.33);
++        return fract((p3.x + p3.y) * p3.z);
++    }
++
++    float rainLayer(vec2 world, float time, float cellSize, float grow, float spawnAt) {
++        float rings = 0.0;
++        float worldPixel = max(length(dFdx(world)), length(dFdy(world)));
++        float width = max(2.2, worldPixel * 1.4);
++        vec2 origin = floor(world / cellSize);
++        vec2 local = world - origin * cellSize;
++        for (int y = -1; y <= 1; y++) {
++            for (int x = -1; x <= 1; x++) {
++                vec2 cell = origin + vec2(float(x), float(y));
++                float phase = rainHash(cell);
++                float localTime = time + phase * 8.0;
++                float age = fract(localTime);
++                vec2 seed = cell + floor(localTime) * vec2(19.0, 7.0);
++                if (rainHash(seed) > spawnAt) {
++                    vec2 spot = vec2(rainHash(seed + 1.3), rainHash(seed + 4.1)) * cellSize;
++                    float dist = length(local - vec2(float(x), float(y)) * cellSize - spot);
++                    float radius = 2.5 + age * grow;
++                    float ring = 1.0 - smoothstep(0.0, width, abs(dist - radius));
++                    float splash = (1.0 - smoothstep(0.0, 3.5, dist)) * (1.0 - smoothstep(0.0, 0.16, age));
++                    float fade = (1.0 - age) * smoothstep(0.0, 0.05, age);
++                    rings += max(ring * 0.55, splash * 0.2) * fade;
++                }
++            }
++        }
++        return rings;
++    }
++
++    float rainRipples(vec2 world, float time) {
++        float rings = rainLayer(world, time * 0.9, 64.0, 12.0, 0.4);
++        rings += rainLayer(world, time * 1.2 + 2.2, 96.0, 18.0, 0.68);
++        return clamp(rings, 0.0, 1.0);
++    }
++
++    void shadeWater(inout vec3 color, float alpha) {
++        if (vUp < 0.8 || vUp > 1.5 || alpha < 0.08 || alpha > 0.97) {
++            return;
++        }
++        if (max(color.g, color.b) < color.r + 0.02) {
++            return;
++        }
++
++        float t = float(frame_count) * 0.012;
++        float ax = vWorld.x * 0.04 + t;
++        float az = vWorld.z * 0.035 - t * 0.8;
++        float bx = vWorld.x * 0.09 - t * 1.4;
++        float bz = vWorld.z * 0.08 + t * 0.6;
++        float dhdx = cos(ax) * sin(az) * 0.028 + cos(bx) * sin(bz) * 0.027;
++        float dhdz = sin(ax) * cos(az) * 0.024 + sin(bx) * cos(bz) * 0.024;
++        vec3 normal = normalize(vec3(-dhdx, 1.0, -dhdz));
++
++        vec3 view = uEye - vWorld;
++        float vlen = max(length(view), 1.0);
++        view /= vlen;
++        float facing = clamp(dot(normal, view), 0.0, 1.0);
++        float fresnel = pow(1.0 - facing, 2.4);
++
++        vec3 deep = color * vec3(0.62, 0.78, 0.95);
++        color = mix(deep, color, 0.55 + facing * 0.35);
++        vec3 sky = mix(uHorizon, color, 0.55);
++        color = mix(color, sky, fresnel * 0.4);
++
++        vec3 halfV = normalize(view + vec3(0.12, 0.96, 0.18));
++        float spec = pow(clamp(dot(normal, halfV), 0.0, 1.0), 48.0);
++        color += vec3(0.72, 0.82, 0.9) * spec * (0.16 + fresnel * 0.3);
++
++        if (uRain > 0.02) {
++            float drops = rainLayer(vWorld.xz, t * 1.7, 72.0, 15.0, 0.28);
++            drops += rainLayer(vWorld.xz, t * 2.3 + 2.5, 46.0, 9.0, 0.5);
++            drops = clamp(drops, 0.0, 1.0) * min(uRain * 1.4, 1.0);
++            color *= 1.0 - drops * 0.06;
++            color += vec3(0.5, 0.56, 0.62) * drops * 0.16;
++        }
++    }
++
+     vec4 fromLinear(vec4 linearRGB){
+         bvec3 cutoff = lessThan(linearRGB.rgb, vec3(0.0031308));
+         vec3 higher = vec3(1.055)*pow(linearRGB.rgb, vec3(1.0/2.4)) - vec3(0.055);
+@@ -251,15 +376,265 @@
+ 
+         texel = WRAP(texel, -0.51, 1.51);
+         texel = clamp(texel, 0.0, 1.0);
+-        // TODO discard if alpha is 0?
+-        @if(o_fog)
++
++        @if(o_textures[0])
++            if (uSceneLightAmt.x > 0.001) {
++                float lum = dot(texVal0.rgb, vec3(0.299, 0.587, 0.114));
++                float depth = gl_FragCoord.z;
++                vec3 n = normalize(vec3(dFdx(depth) * 28.0 + dFdx(lum) * 1.8,
++                                        dFdy(depth) * 28.0 + dFdy(lum) * 1.8,
++                                        0.45));
++                float ndotl = clamp(dot(n, normalize(uSceneLightDir)), 0.0, 1.0);
++                float shade = 1.0 + 0.36 * (ndotl * 2.0 - 1.0);
++                vec3 tint = mix(vec3(1.0), uSceneLightColor, 0.65);
++                float amt = uSceneLightAmt.x;
++                @if(o_texture_edge)
++                    amt *= 0.35;
++                @end
++                @if(o_alpha)
++                    texel.rgb *= mix(vec3(1.0), tint * shade, amt);
++                @else
++                    texel *= mix(vec3(1.0), tint * shade, amt);
++                @end
++                if (uSceneLightAmt.y > 0.001) {
++                    float spec = pow(ndotl, 18.0) * uSceneLightAmt.y;
++                    @if(o_alpha)
++                        texel.rgb += uSceneLightColor * spec;
++                    @else
++                        texel += uSceneLightColor * spec;
++                    @end
++                }
++            }
++        @end
++
++        if (uPointCount > 0 && vUp > -1.5 && vUp < 1.5) {
++            vec3 axis = cross(dFdx(vWorld), dFdy(vWorld));
++            float axisLen = length(axis);
++            vec3 glow = vec3(0.0);
++            if (axisLen > 0.0001) {
++                axis /= axisLen;
++                for (int i = 0; i < 8; i++) {
++                    if (i >= uPointCount) {
++                        break;
++                    }
++                    vec3 toLight = uPointPos[i].xyz - vWorld;
++                    float dist = length(toLight);
++                    float radius = uPointPos[i].w;
++                    if (dist > 0.5 && dist < radius) {
++                        float reach = dist / radius;
++                        float falloff = 1.0 - reach * reach;
++                        float face = clamp(dot(axis, toLight / dist), 0.0, 1.0);
++                        float shade = falloff * (face * 0.82 + 0.18);
++                        vec3 ray = -toLight / dist;
++                        float blocked = 1.0;
++                        for (int c = 0; c < 6; c++) {
++                            if (c >= uCasterCount) {
++                                break;
++                            }
++                            vec3 feet = uCaster[c].xyz;
++                            float body = uCaster[c].w;
++                            if (length((feet + vec3(0.0, body * 0.5, 0.0)) - uPointPos[i].xyz) < 70.0) {
++                                continue;
++                            }
++                            for (int part = 0; part < 2; part++) {
++                                float lift = part == 0 ? 0.28 : 0.74;
++                                vec3 mid = feet + vec3(0.0, body * lift, 0.0);
++                                float along = dot(mid - uPointPos[i].xyz, ray);
++                                if (along > 16.0 && along < dist - 12.0) {
++                                    float side = length((uPointPos[i].xyz + ray * along) - mid);
++                                    float rad = 16.0 + body * 0.16;
++                                    float hit = 1.0 - smoothstep(rad * 0.35, rad, side);
++                                    blocked = min(blocked, 1.0 - hit * 0.82);
++                                }
++                            }
++                        }
++                        glow += uPointCol[i].rgb * shade * blocked;
++                    }
++                }
++            }
+             @if(o_alpha)
+-                texel = vec4(mix(texel.rgb, vFog.rgb, vFog.a), texel.a);
++                texel.rgb *= 1.0 + glow * 1.65;
+             @else
+-                texel = mix(texel, vFog.rgb, vFog.a);
++                texel *= 1.0 + glow * 1.65;
+             @end
++        }
++
++        @if(o_textures[0])
++            if (vUp > -1.5 && vUp < 1.5) {
++                vec2 texelStep = 1.5 / texSize0;
++                vec3 lumaWeight = vec3(0.299, 0.587, 0.114);
++                float heightLeft = dot(hookTexture2D(0, uTex0, vTexCoordAdj0 + vec2(-texelStep.x, 0.0), texSize0).rgb, lumaWeight);
++                float heightRight = dot(hookTexture2D(0, uTex0, vTexCoordAdj0 + vec2(texelStep.x, 0.0), texSize0).rgb, lumaWeight);
++                float heightDown = dot(hookTexture2D(0, uTex0, vTexCoordAdj0 + vec2(0.0, -texelStep.y), texSize0).rgb, lumaWeight);
++                float heightUp = dot(hookTexture2D(0, uTex0, vTexCoordAdj0 + vec2(0.0, texelStep.y), texSize0).rgb, lumaWeight);
++                float heightTL = dot(hookTexture2D(0, uTex0, vTexCoordAdj0 + vec2(-texelStep.x, texelStep.y), texSize0).rgb, lumaWeight);
++                float heightTR = dot(hookTexture2D(0, uTex0, vTexCoordAdj0 + vec2(texelStep.x, texelStep.y), texSize0).rgb, lumaWeight);
++                float heightBL = dot(hookTexture2D(0, uTex0, vTexCoordAdj0 + vec2(-texelStep.x, -texelStep.y), texSize0).rgb, lumaWeight);
++                float heightBR = dot(hookTexture2D(0, uTex0, vTexCoordAdj0 + vec2(texelStep.x, -texelStep.y), texSize0).rgb, lumaWeight);
++                float slopeX = (heightTR + 2.0 * heightRight + heightBR) - (heightTL + 2.0 * heightLeft + heightBL);
++                float slopeY = (heightBL + 2.0 * heightDown + heightBR) - (heightTL + 2.0 * heightUp + heightTR);
++                vec3 normal = normalize(vec3(slopeX, slopeY, 0.42));
++                vec3 keyLight = normalize(vec3(-0.4, 0.55, 0.75));
++                float shade = 1.0 + (dot(normal, keyLight) - keyLight.z) * 1.05;
++                shade = clamp(shade, 0.8, 1.2);
++                @if(o_texture_edge)
++                    shade = mix(1.0, shade, 0.4);
++                @end
++                @if(o_alpha)
++                    texel.rgb *= shade;
++                @else
++                    texel *= shade;
++                @end
++            }
+         @end
+ 
++        if (uShadowStrength > 0.001 && vShadow.z < 1.5 && vShadow.x > 0.0 && vShadow.x < 1.0 && vShadow.y > 0.0 && vShadow.y < 1.0) {
++            vec2 shadowStep = vec2(1.0 / 2048.0);
++            float slope = length(vec2(dFdx(vShadow.z), dFdy(vShadow.z)));
++            float bias = clamp(0.0028 + slope * 0.6, 0.0028, 0.01);
++            float vis = 0.0;
++            for (int shadowY = 0; shadowY < 2; shadowY++) {
++                for (int shadowX = 0; shadowX < 2; shadowX++) {
++                    vec2 shadowUv = vShadow.xy + (vec2(float(shadowX), float(shadowY)) - 0.5) * shadowStep;
++                    float closest = @{texture}(uShadowMap, shadowUv).r;
++                    // Depth 0 is the light's near plane, not a building. A clamped triangle used to land here and shade the whole view.
++                    vis += (closest < 0.04 || (vShadow.z - bias) <= closest) ? 1.0 : 0.0;
++                }
++            }
++            vis *= 0.25;
++            float edge = smoothstep(0.0, 0.15, vShadow.x) * smoothstep(1.0, 0.85, vShadow.x);
++            edge *= smoothstep(0.0, 0.15, vShadow.y) * smoothstep(1.0, 0.85, vShadow.y);
++            vis = mix(1.0, vis, edge);
++            float lit = max(texel.r, max(texel.g, texel.b));
++            float shadeFloor = mix(0.55, 0.38, smoothstep(0.40, 0.80, lit));
++            float sunShade = mix(shadeFloor, 1.0, vis);
++            sunShade = mix(1.0, sunShade, uShadowStrength);
++            @if(o_alpha)
++                texel.rgb *= sunShade;
++            @else
++                texel *= sunShade;
++            @end
++        }
++
++        if (uRain > 0.02 && vUp > 0.55 && vUp < 1.5) {
++            float facing = smoothstep(0.7, 0.94, vUp) * uRain;
++            @if(o_texture_edge)
++                facing = 0.0;
++            @end
++            @if(o_alpha)
++                @if(!o_texture_edge)
++                    if (max(texel.g, texel.b) > texel.r + 0.02 && texel.a > 0.08 && texel.a < 0.97 && vUp > 0.8) {
++                        facing = 0.0;
++                    }
++                @end
++            @end
++            @if(o_alpha)
++                texel.rgb *= 1.0 - facing * 0.1;
++            @else
++                texel *= 1.0 - facing * 0.1;
++            @end
++            @if(o_textures[0])
++                vec2 puddleUv = vTexCoord0 * 4.0;
++                float patch = puddleNoise(puddleUv) * 0.7 + puddleNoise(puddleUv * 2.1 + 4.0) * 0.3;
++                float puddle = smoothstep(0.72, 0.9, patch) * facing;
++                vec3 sky = vec3(0.28, 0.32, 0.36);
++                float drops = rainRipples(vWorld.xz, float(frame_count) * 0.02) * facing;
++                @if(o_alpha)
++                    vec3 wet = texel.rgb * vec3(0.5, 0.53, 0.58);
++                    texel.rgb = mix(texel.rgb, mix(wet, sky, 0.2), puddle);
++                    texel.rgb *= 1.0 - drops * 0.1;
++                    texel.rgb += vec3(0.5, 0.56, 0.62) * drops * 0.14;
++                @else
++                    vec3 wet = texel * vec3(0.5, 0.53, 0.58);
++                    texel = mix(texel, mix(wet, sky, 0.2), puddle);
++                    texel *= 1.0 - drops * 0.1;
++                    texel += vec3(0.5, 0.56, 0.62) * drops * 0.14;
++                @end
++            @end
++        }
++
++        @if(o_alpha)
++            @if(!o_texture_edge)
++                shadeWater(texel.rgb, texel.a);
++            @end
++        @end
++
++        if (uLightning > 0.02 && vUp > -0.5 && vUp < 1.5) {
++            float facing = clamp(vUp, 0.0, 1.0);
++            float hit = uLightning * (0.28 + facing * 0.72);
++            vec3 bolt = vec3(0.78, 0.86, 1.0) * hit;
++            @if(o_alpha)
++                texel.rgb += bolt;
++            @else
++                texel += bolt;
++            @end
++        }
++
++        if (vUp > 1.5) {
++            float skyHeight = clamp(vUp - 4.0, -1.0, 1.0);
++            float horizon = smoothstep(0.72, -0.25, skyHeight);
++            float drift = float(frame_count) * 0.0035;
++            vec2 wind = vShadow.xy * 1.7 + vec2(drift, drift * 0.28);
++            float band = puddleNoise(wind);
++            float puff = puddleNoise(wind * 2.4 + vec2(5.0, -drift * 0.45));
++            float cloud = smoothstep(0.42, 0.74, band * 0.62 + puff * 0.38);
++            cloud *= mix(0.22, 1.0, horizon);
++            float luma = dot(texel.rgb, vec3(0.299, 0.587, 0.114));
++            vec3 cloudColor = mix(texel.rgb * 1.45, vec3(0.84, 0.87, 0.92), smoothstep(0.04, 0.4, luma));
++            float cover = mix(0.28, 0.72, horizon);
++            @if(o_alpha)
++                texel.rgb = mix(texel.rgb, cloudColor, cloud * cover);
++                texel.rgb += vec3(0.55, 0.62, 0.78) * uLightning * (0.25 + horizon * 0.45);
++            @else
++                texel = mix(texel, cloudColor, cloud * cover);
++                texel += vec3(0.55, 0.62, 0.78) * uLightning * (0.25 + horizon * 0.45);
++            @end
++            if (uAerial > 0.5) {
++                float skyHaze = smoothstep(0.2, 0.95, horizon);
++                @if(o_alpha)
++                    texel.rgb = mix(texel.rgb, uHorizon, skyHaze * 0.8);
++                @else
++                    texel = mix(texel, uHorizon, skyHaze * 0.8);
++                @end
++            }
++        }
++
++        // Outdoors, ease the distance into the horizon color of the current sky.
++        // Caves leave uAerial at 0 and keep the original fog ramp.
++        if (uAerial > 0.5 && vUp > -1.5 && vUp < 1.5) {
++            vec3 ray = vWorld - uEye;
++            float dist = max(length(ray), 1.0);
++            float elev = ray.y / dist;
++            float upClear = smoothstep(0.04, 0.5, elev);
++            float aerial = (1.0 - exp(-dist * 0.00022)) * mix(1.0, 0.22, upClear);
++            @if(o_fog)
++                float eased = vFog.a * vFog.a * (3.0 - 2.0 * vFog.a);
++                eased *= mix(1.0, 0.45, upClear);
++                aerial = max(aerial, eased);
++            @end
++            aerial = clamp(aerial, 0.0, 1.0);
++            float fogLuma = dot(uHorizon, vec3(0.299, 0.587, 0.114));
++            vec3 zenith = mix(uHorizon * vec3(0.5, 0.58, 0.82), uHorizon * 0.78, smoothstep(0.4, 0.75, fogLuma));
++            vec3 fogCol = mix(zenith, uHorizon, 1.0 - upClear);
++            @if(o_alpha)
++                float baseLuma = dot(texel.rgb, vec3(0.299, 0.587, 0.114));
++                vec3 faded = mix(texel.rgb, vec3(baseLuma), aerial * 0.35);
++                texel.rgb = mix(faded, fogCol, aerial);
++            @else
++                float baseLuma = dot(texel, vec3(0.299, 0.587, 0.114));
++                vec3 faded = mix(texel, vec3(baseLuma), aerial * 0.35);
++                texel = mix(faded, fogCol, aerial);
++            @end
++        } else {
++            @if(o_fog)
++                @if(o_alpha)
++                    texel = vec4(mix(texel.rgb, vFog.rgb, vFog.a), texel.a);
++                @else
++                    texel = mix(texel, vFog.rgb, vFog.a);
++                @end
++            @end
++        }
++
+         @if(o_texture_edge && o_alpha)
+             if (texel.a > 0.19) texel.a = 1.0; else discard;
+         @end
+diff --git a/src/ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.cpp b/src/ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.cpp
+index 7f0397e2..7e258893 100644
+--- a/src/ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.cpp
++++ b/src/ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.cpp
+@@ -6,14 +6,29 @@ ConnectedPhysicalDeviceManager::ConnectedPhysicalDeviceManager() {
+ }
+ 
+ ConnectedPhysicalDeviceManager::~ConnectedPhysicalDeviceManager() {
++    for (const auto& [instanceId, gamepad] : mConnectedSDLGamepads) {
++        SDL_GameControllerClose(gamepad);
++    }
+ }
+ 
+ std::unordered_map<int32_t, SDL_GameController*>
+ ConnectedPhysicalDeviceManager::GetConnectedSDLGamepadsForPort(uint8_t portIndex) {
+     std::unordered_map<int32_t, SDL_GameController*> result;
+ 
++    // The launcher can reassign an already-connected controller without an SDL
++    // hotplug event. Its preload marks the previous handle detached immediately.
++    bool refresh = mConnectedSDLGamepads.empty() && SDL_TICKS_PASSED(SDL_GetTicks(), mNextEmptyDeviceCheck);
++    for (const auto& [instanceId, gamepad] : mConnectedSDLGamepads) {
++        if (!SDL_GameControllerGetAttached(gamepad)) {
++            refresh = true;
++            break;
++        }
++    }
++    if (refresh) {
++        RefreshConnectedSDLGamepads();
++    }
+     for (const auto& [instanceId, gamepad] : mConnectedSDLGamepads) {
+-        if (!PortIsIgnoringInstanceId(portIndex, instanceId)) {
++        if (SDL_GameControllerGetAttached(gamepad) && !PortIsIgnoringInstanceId(portIndex, instanceId)) {
+             result[instanceId] = gamepad;
+         }
+     }
+@@ -50,8 +65,13 @@ void ConnectedPhysicalDeviceManager::HandlePhysicalDeviceDisconnect(int32_t sdlJ
+ }
+ 
+ void ConnectedPhysicalDeviceManager::RefreshConnectedSDLGamepads() {
++    // Keep old references alive while opening replacements, so unchanged pads
++    // stay open. Release every reference afterwards instead of leaking one on
++    // each hotplug/reassignment refresh.
++    auto previous = std::move(mConnectedSDLGamepads);
+     mConnectedSDLGamepads.clear();
+     mConnectedSDLGamepadNames.clear();
++    mNextEmptyDeviceCheck = SDL_GetTicks() + 200;
+     static SDL_JoystickGUID sZeroGuid;
+ 
+     for (int32_t i = 0; i < SDL_NumJoysticks(); i++) {
+@@ -85,6 +105,11 @@ void ConnectedPhysicalDeviceManager::RefreshConnectedSDLGamepads() {
+         auto instanceId = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gamepad));
+         if (instanceId < 0) {
+             SPDLOG_ERROR("SDL JoystickInstanceID error (GUID: {}): {}", deviceGuidCStr, SDL_GetError());
++            SDL_GameControllerClose(gamepad);
++            continue;
++        }
++        if (!SDL_GameControllerGetAttached(gamepad)) {
++            SDL_GameControllerClose(gamepad);
+             continue;
+         }
+ 
+@@ -104,5 +129,11 @@ void ConnectedPhysicalDeviceManager::RefreshConnectedSDLGamepads() {
+             mIgnoredInstanceIds[port].insert(instanceId);
+         }
+     }
++    for (const auto& [instanceId, gamepad] : previous) {
++        SDL_GameControllerClose(gamepad);
++    }
++    for (auto& [port, ignored] : mIgnoredInstanceIds) {
++        std::erase_if(ignored, [this](int32_t id) { return !mConnectedSDLGamepads.contains(id); });
++    }
+ }
+ } // namespace Ship
+diff --git a/src/ship/debug/CrashHandler.cpp b/src/ship/debug/CrashHandler.cpp
+index 39d76bee..de08a83c 100644
+--- a/src/ship/debug/CrashHandler.cpp
++++ b/src/ship/debug/CrashHandler.cpp
+@@ -189,15 +189,17 @@ static void ErrorHandler(int sig, siginfo_t* sigInfo, void* data) {
+         snprintf(intToCharBuffer, sizeof(intToCharBuffer), "%i ", (int)i);
+         WRITE_VAR_LINE(crashHandler, intToCharBuffer, functionName.c_str());
+     }
++    free(symbols);
++    /* Write the stack before the dialog. The dialog forks zenity and waits, and that
++     * wait never finishes from a multithreaded process, so the log used to be lost. */
++    crashHandler->PrintCommon();
++    Context::GetRawInstance()->GetLogger()->flush();
++
+     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, (Context::GetRawInstance()->GetName() + " has crashed").c_str(),
+                              (Context::GetRawInstance()->GetName() +
+                               " has crashed. Please upload the logs to the support channel in discord.")
+                                  .c_str(),
+                              nullptr);
+-    free(symbols);
+-    crashHandler->PrintCommon();
+-
+-    Context::GetRawInstance()->GetLogger()->flush();
+     spdlog::shutdown();
+     exit(1);
+ }

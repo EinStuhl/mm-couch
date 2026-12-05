@@ -1,0 +1,54 @@
+{
+  "name": "Big Chungus",
+  "version": "1.0.0",
+  "description": "",
+  "main": "zzplayas.js",
+  "author": "Maplesstar",
+  "credits": "",
+  "license": "GPL-3.0",
+  "core": [
+    "OcarinaofTime",
+    "MajorasMask"
+  ],
+  "compression": "zip",
+  "zzplayas": {
+    "OOT": {
+      "adult_model": [
+        {
+          "file": "BigChungusPlayas.zobj",
+          "name": "BigChungus"
+        }
+      ],
+      "child_model": [
+        {
+          "file": "",
+          "name": ""
+        }
+      ],
+      "anim_file": {
+        "file": "",
+        "name": ""
+      },
+      "colors": {
+        "kokiri": "",
+        "goron": "",
+        "zora": "",
+        "silver": "",
+        "golden": ""
+      },
+      "oot_script": "ootscript.js",
+      "options": {
+        "applyAnimBankOnEquip": false,
+        "applySoundOnEquip": false
+      }
+    },
+    "MM": {
+      "child_model": [
+        {
+          "file": "BigChungusPlayas.zobj",
+          "name": "BigChungus"
+        }
+      ]
+    }
+  }
+}

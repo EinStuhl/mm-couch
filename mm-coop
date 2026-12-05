@@ -1,0 +1,2532 @@
+#!/usr/bin/env python3
+"""Start a local Majora's Mask couch session.
+
+The desktop icon starts one player in one window. Hold Start for 5 seconds
+on an unused Pro Controller to add that player (top and bottom on a wide
+screen, then three and four windows). Hold Start for 5 seconds on that
+player's pad to drop them. Music stays on player 1; sound effects stay on
+for everyone.
+
+The launch panel imports Session from this file to start, restart, or stop
+one player without taking the others down.
+"""
+
+import ctypes
+import fcntl
+import mmap
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+_LAUNCHER_DIR = Path(__file__).resolve().parent
+if str(_LAUNCHER_DIR) not in sys.path:
+    sys.path.insert(0, str(_LAUNCHER_DIR))
+import mm_share
+import mm_profiles
+import mm_costumes
+
+HOME = Path.home()
+APP = "com.hylianmodding.modloader64"
+DATA = HOME / ".var/app" / APP / "data"
+TEMPLATE = DATA / "modloader64" / "ModLoader"
+TEXTURES = DATA / "mupen64plus" / "hires_texture"
+SESSION = DATA / "mm-coop"
+LAUNCHER_DIR = Path(__file__).resolve().parent
+PAD_RECONNECT_SRC = LAUNCHER_DIR / "pad-reconnect.c"
+PAD_RECONNECT_SO = LAUNCHER_DIR / "pad-reconnect.so"
+PAD_SHM_H = LAUNCHER_DIR / "pad-shm.h"
+LOBBY_FILE = LAUNCHER_DIR / "lobby.json"
+LOG_DIR = LAUNCHER_DIR / "logs"
+# src/ is the 2 Ship tree fetch-2ship.sh downloads and builds. It is not part of this repo.
+SHIP_DIR = LAUNCHER_DIR / "src"
+SHIP_COOP_ELF = SHIP_DIR / "build-cmake" / "mm" / "2s2h.elf"
+SHIP_STOCK_ELF = SHIP_COOP_ELF
+SHIP_O2R = SHIP_DIR / "mm" / "2ship.o2r"
+SHIP_MM_O2R = SHIP_DIR / "mm" / "mm.o2r"
+SHIP_ASSETS = SHIP_DIR / "mm" / "assets"
+SHIP_LIB_DIR = SHIP_DIR / "build-cmake" / "mm"
+SHIP_CONTROLLER_DB = SHIP_DIR / "gamecontrollerdb.txt"
+SHIP_CONFIG_TEMPLATE = SHIP_DIR / "2ship2harkinian.json"
+SHIP_MODS = LAUNCHER_DIR / "mods"
+MM_RELOADED = SHIP_MODS / "mm-reloaded.o2r"
+NATIVE_MM_SESSION = LAUNCHER_DIR / "sessions" / "mm"
+
+STOCK_ROM_NAME = "Legend of Zelda, The - Majora's Mask (USA).z64"
+ROM_NAME = STOCK_ROM_NAME
+LOBBY_NAME = "mm-local"
+PORT = 8082
+MOD_PAK = "MajorasMaskOnline.pak"
+COLOR_PAK = "MMCoopColors.pak"
+MUTE_PAK = "MMCoopMuteBgm.pak"
+MUTE_SRC = LAUNCHER_DIR / "mods" / "MMCoopMuteBgm"
+# Installed into ModLoader mods/. Each player only enables their own pak.
+CHARACTER_PAKS = (
+    "Child_ToonDarkMagicianGirl.pak",
+    "Child_Spongebob.pak",
+    "Child_PrincessRuto.pak",
+    "Child_Cool_Spot.pak",
+)
+# Costume names = extracted folder that holds the MM .zobj (ModelManager uses parent dir name).
+PLAYER_MODELS = {
+    1: {"paks": ["Child_ToonDarkMagicianGirl.pak"], "costume": "Child_ToonDarkMagicianGirl"},
+    2: {"paks": ["Child_Spongebob.pak"], "costume": "Spongebob"},
+    3: {"paks": ["Child_PrincessRuto.pak"], "costume": "Child_PrincessRuto"},
+    4: {"paks": ["Child_Cool_Spot.pak"], "costume": "Child_Cool_Spot"},
+}
+# OoT costume keys are the model name plus " (Adult)" or " (Child)".
+OOT_PLAYER_MODELS = {
+    1: {
+        "paks": ["Combined_Yugi_Yami_OOT.pak"],
+        "label": "Yugi",
+        "adult": "Yami (Adult)",
+        "child": "Yugi Moto (Child)",
+    },
+    2: {
+        "paks": ["PeterGriffin.pak"],
+        "label": "Peter Griffin",
+        "adult": "Peter Griffin (Adult)",
+        "child": "Peter Griffin (Child)",
+    },
+    3: {
+        "paks": ["Combined_Goku.pak"],
+        "label": "Goku",
+        "adult": "Combined_Goku 0 (Adult)",
+        "child": "Combined_Goku 2 (Child)",
+    },
+    4: {
+        "paks": ["Child_PrincessRuto.pak"],
+        "label": "Princess Ruto",
+        "adult": "",
+        "child": "Child_PrincessRuto 1 (Child)",
+    },
+}
+OOT_MODEL_SOURCES = (
+    (LAUNCHER_DIR / "models" / "_combined_src" / "Peter Griffin", LAUNCHER_DIR / "PeterGriffin.pak"),
+    (LAUNCHER_DIR / "models" / "_combined_src" / "Combined_Goku", LAUNCHER_DIR / "Combined_Goku.pak"),
+)
+OOT_ROM_NAME = "Legend of Zelda, The - Ocarina of Time (U) (V1.2) [!].z64"
+OOT_ROM_ZIP = LAUNCHER_DIR / "Legend of Zelda, The - Ocarina of Time (U) (V1.2) [!].zip"
+# GhostlyDark's OoT Reloaded HD pack. GLideN64 loads this name from the cache folder.
+OOT_TEXTURE_DIR = DATA / "mupen64plus" / "oot-reloaded"
+OOT_HTS_NAME = "THE LEGEND OF ZELDA_HIRESTEXTURES.hts"
+CURRENT = {"id": "mm", "mute": True, "colors": True, "hires": False, "prefix": "MMCOOP"}
+WIDESCREEN_PPF = LAUNCHER_DIR / "patches" / "widescreen.ppf"
+WIDESCREEN_TEXTURES = LAUNCHER_DIR / "patches" / "Widescreen"
+
+# SDL HIDAPI layout for a Nintendo Switch Pro Controller.
+# The triggers rest at -32768, so they must never be bound to a "-" direction.
+PRO_BUTTONS = {
+    "AnalogDeadzone": "4096,4096",
+    "AnalogPeak": "32768,32768",
+    "DPad R": "button(14)",
+    "DPad L": "button(13)",
+    "DPad D": "button(12)",
+    "DPad U": "button(11)",
+    "Start": "button(6)",
+    "Z Trig": "axis(4+)",
+    "B Button": "button(0)",
+    "A Button": "button(1)",
+    "C Button R": "axis(2+)",
+    "C Button L": "axis(2-)",
+    "C Button D": "axis(3+)",
+    "C Button U": "axis(3-)",
+    "R Trig": "button(10)",
+    "L Trig": "button(9)",
+    "Mempak switch": "",
+    "Rumblepak switch": "",
+    "X Axis": "axis(0-,0+)",
+    "Y Axis": "axis(1-,1+)",
+}
+
+
+def relink(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink() or link.exists():
+        if link.is_dir() and not link.is_symlink():
+            raise SystemExit(f"{link} is a real directory; refusing to replace it")
+        link.unlink()
+    link.symlink_to(os.path.relpath(target, link.parent))
+
+
+def lobby_password() -> str:
+    LAUNCHER_DIR.mkdir(parents=True, exist_ok=True)
+    if LOBBY_FILE.exists():
+        saved = json.loads(LOBBY_FILE.read_text())
+        if saved.get("lobby") == LOBBY_NAME and saved.get("password"):
+            return saved["password"]
+    password = os.urandom(8).hex()
+    LOBBY_FILE.write_text(json.dumps({"lobby": LOBBY_NAME, "password": password}, indent=2) + "\n")
+    return password
+
+
+def sdl_library() -> Path | None:
+    candidates = sorted(
+        Path("/var/lib/flatpak/runtime/org.freedesktop.Platform/x86_64").glob(
+            "*/active/files/lib/x86_64-linux-gnu/libSDL2-2.0.so.0"
+        )
+    )
+    if candidates:
+        return candidates[-1]
+    host = Path("/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0")
+    return host if host.exists() else None
+
+
+def hid_uniq(dev_path: str) -> str:
+    """Bluetooth address for a hidraw or event node. Empty when the node has none."""
+    name = Path(dev_path).name if dev_path else ""
+    if name.startswith("hidraw"):
+        cursor = Path("/sys/class/hidraw") / name
+    elif name.startswith("event"):
+        cursor = Path("/sys/class/input") / name
+    else:
+        return ""
+    for _ in range(5):
+        for uevent in (cursor / "device" / "uevent", cursor / "uevent"):
+            if not uevent.exists():
+                continue
+            for line in uevent.read_text(errors="replace").splitlines():
+                if line.startswith("HID_UNIQ=") and line.split("=", 1)[1].strip():
+                    return line.split("=", 1)[1].strip().lower()
+        device = cursor / "device"
+        if not device.exists():
+            break
+        cursor = device.resolve()
+    return ""
+
+
+def list_sdl_pads():
+    """Joystick order Mupen actually opens. Joydev numbering does not match it."""
+    library = sdl_library()
+    if library is None:
+        raise SystemExit("SDL2 was not found, so the Pro Controllers cannot be assigned.")
+    sdl = ctypes.CDLL(str(library))
+    sdl.SDL_Init.argtypes = [ctypes.c_uint32]
+    sdl.SDL_Init.restype = ctypes.c_int
+    sdl.SDL_NumJoysticks.restype = ctypes.c_int
+    sdl.SDL_JoystickNameForIndex.argtypes = [ctypes.c_int]
+    sdl.SDL_JoystickNameForIndex.restype = ctypes.c_char_p
+    sdl.SDL_JoystickPathForIndex.argtypes = [ctypes.c_int]
+    sdl.SDL_JoystickPathForIndex.restype = ctypes.c_char_p
+    sdl.SDL_Quit.restype = None
+    if sdl.SDL_Init(0x00000200) != 0:
+        raise SystemExit("SDL2 could not list the controllers.")
+    pads = []
+    try:
+        for index in range(sdl.SDL_NumJoysticks()):
+            raw = sdl.SDL_JoystickNameForIndex(index)
+            path = sdl.SDL_JoystickPathForIndex(index)
+            dev_path = path.decode() if path else ""
+            pads.append((index, raw.decode() if raw else f"controller {index}", hid_uniq(dev_path)))
+    finally:
+        sdl.SDL_Quit()
+    return pads
+
+
+def _newer_than(path: Path, *sources: Path) -> bool:
+    if not path.exists():
+        return False
+    stamp = path.stat().st_mtime
+    return all(source.exists() and stamp >= source.stat().st_mtime for source in sources)
+
+
+def ensure_pad_reconnect() -> None:
+    if not PAD_RECONNECT_SRC.exists():
+        raise SystemExit(f"Missing {PAD_RECONNECT_SRC}")
+    if _newer_than(PAD_RECONNECT_SO, PAD_RECONNECT_SRC, PAD_SHM_H):
+        return
+    subprocess.run(
+        ["gcc", "-shared", "-fPIC", "-O2", "-o", str(PAD_RECONNECT_SO), str(PAD_RECONNECT_SRC), "-ldl"],
+        check=True,
+    )
+
+
+def sdl_build_paths() -> tuple[Path, Path]:
+    include = Path("/usr/include")
+    library = Path("/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0")
+    if include.is_dir() and library.exists():
+        return include, library
+    raise SystemExit("SDL2 was not found, so the controller library cannot be built.")
+
+
+def ship_elf_source() -> Path:
+    """Prefer the co-op build. The AppImage elf has no multiplayer module."""
+    if SHIP_COOP_ELF.exists():
+        return SHIP_COOP_ELF
+    return SHIP_STOCK_ELF
+
+
+def preload_library() -> Path | None:
+    """Copy the reconnect helper somewhere ld.so can load.
+
+    LD_PRELOAD is split on spaces, so a path inside "Majoras Mask" is read as
+    two files and the helper never attaches.
+    """
+    ensure_pad_reconnect()
+    if not PAD_RECONNECT_SO.exists():
+        return None
+    if CURRENT["id"] == "mm":
+        target = HOME / ".cache" / "mm-coop" / "pad-reconnect.so"
+    else:
+        target = SESSION / "pad-reconnect.so"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    source = PAD_RECONNECT_SO.stat()
+    if not target.exists() or target.stat().st_mtime < source.st_mtime or target.stat().st_size != source.st_size:
+        # Other player windows may still have the previous library mapped.
+        # Replacing its inode avoids modifying executable pages under them.
+        with tempfile.NamedTemporaryFile(prefix=".pad-reconnect-", dir=target.parent, delete=False) as staged:
+            staged_path = Path(staged.name)
+        try:
+            shutil.copy2(PAD_RECONNECT_SO, staged_path)
+            os.replace(staged_path, target)
+        finally:
+            staged_path.unlink(missing_ok=True)
+    return target
+
+
+def screen_size():
+    screen = play_screen()
+    return screen["w"], screen["h"]
+
+
+def play_screen() -> dict:
+    """One monitor: the output under the pointer. Never the virtual desktop."""
+    screen = mm_share.pointer_screen()
+    if screen.get("w", 0) >= 100 and screen.get("h", 0) >= 100:
+        return screen
+    return {"name": "", "x": 0, "y": 0, "w": 1920, "h": 1080}
+
+
+def set_cfg_value(text: str, section: str, key: str, value: str) -> str:
+    lines = text.splitlines()
+    section_re = re.compile(r"^\[(.+)\]\s*$")
+    current = None
+    section_start = None
+    key_line = None
+    insert_at = None
+    for index, line in enumerate(lines):
+        found = section_re.match(line)
+        if found:
+            if current == section and key_line is None:
+                insert_at = index
+            current = found.group(1)
+            if current == section:
+                section_start = index
+            continue
+        if current == section and line.startswith(f"{key} ") or (current == section and line.startswith(f"{key}=")):
+            key_line = index
+    rendered = f"{key} = {value}"
+    if key_line is not None:
+        lines[key_line] = rendered
+    elif section_start is not None:
+        lines.insert(section_start + 1 if insert_at is None else insert_at, rendered)
+    else:
+        lines.extend(["", f"[{section}]", rendered])
+    return "\n".join(lines) + "\n"
+
+
+def strip_input_sections(text: str) -> str:
+    lines = []
+    skipping = False
+    for line in text.splitlines():
+        if line.startswith("[Input-SDL-Control"):
+            skipping = True
+            continue
+        if skipping and line.startswith("[") and not line.startswith("[Input-SDL-Control"):
+            skipping = False
+        if not skipping:
+            lines.append(line)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def control_block(index: int, plugged: bool, mode: int, device: int, name: str, buttons: dict) -> str:
+    lines = [
+        f"[Input-SDL-Control{index}]",
+        "version = 2.000000",
+        f"mode = {mode}",
+        f"device = {device}",
+        f'name = "{name}"',
+        f"plugged = {'True' if plugged else 'False'}",
+        "plugin = 2",
+        "mouse = False",
+    ]
+    if plugged:
+        for key, value in buttons.items():
+            lines.append(f"{key} = {value}")
+    return "\n".join(lines)
+
+
+def apply_ppf3(rom: bytearray, ppf_path: Path) -> None:
+    ppf = ppf_path.read_bytes()
+    if ppf[:5] != b"PPF30":
+        raise SystemExit(f"Expected a PPF3 patch at {ppf_path}")
+    blockcheck = ppf[57]
+    undo = ppf[58]
+    pos = 60
+    if blockcheck:
+        pos += 1024
+    while pos + 9 <= len(ppf):
+        offset = int.from_bytes(ppf[pos:pos + 8], "little")
+        pos += 8
+        count = ppf[pos]
+        pos += 1
+        data = ppf[pos:pos + count]
+        pos += count
+        if undo:
+            pos += count
+        end = offset + count
+        if end > len(rom):
+            rom.extend(b"\0" * (end - len(rom)))
+        rom[offset:end] = data
+
+
+def ensure_widescreen_rom() -> None:
+    """Build the 16:9 ROM from the stock USA dump + Patcher64 Advanced Widescreen."""
+    stock = TEMPLATE / "roms" / STOCK_ROM_NAME
+    dest = TEMPLATE / "roms" / ROM_NAME
+    if not stock.exists():
+        raise SystemExit(f"Missing stock ROM: {stock}")
+    if not WIDESCREEN_PPF.exists():
+        raise SystemExit(f"Missing widescreen patch: {WIDESCREEN_PPF}")
+    if dest.exists() and dest.stat().st_mtime >= WIDESCREEN_PPF.stat().st_mtime and dest.stat().st_size > stock.stat().st_size:
+        return
+    rom = bytearray(stock.read_bytes())
+    apply_ppf3(rom, WIDESCREEN_PPF)
+    for name, offset in (
+        ("carnival_of_time.bin", 0xA9A000),
+        ("four_giants.bin", 0xAACC00),
+        ("lens_of_truth.bin", 0xC74DD0),
+    ):
+        texture = WIDESCREEN_TEXTURES / name
+        if texture.exists():
+            data = texture.read_bytes()
+            rom[offset:offset + len(data)] = data
+    dest.write_bytes(rom)
+    print(f"Built widescreen ROM ({len(rom)} bytes).", flush=True)
+
+
+def install_mute_mod() -> None:
+    """Pack the BGM mute plugin when its sources change."""
+    dest = TEMPLATE / "mods" / MUTE_PAK
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    sources = [path for path in MUTE_SRC.rglob("*") if path.is_file()]
+    if not sources:
+        raise SystemExit(f"Missing music mute mod: {MUTE_SRC}")
+    newest = max(path.stat().st_mtime for path in sources)
+    if dest.exists() and dest.stat().st_mtime >= newest:
+        return
+    pak_format = TEMPLATE / "node_modules" / "modloader64_api" / "PakFormat.js"
+    script = r'''
+const { Pak } = require(process.argv[1]);
+const fs = require("fs");
+const path = require("path");
+const src = process.argv[2];
+const out = process.argv[3];
+const rootName = path.basename(src);
+if (fs.existsSync(out)) fs.unlinkSync(out);
+const pak = new Pak(out);
+function walk(dir) {
+  for (const name of fs.readdirSync(dir)) {
+    const full = path.join(dir, name);
+    if (fs.statSync(full).isDirectory()) walk(full);
+    else {
+      const rel = path.join(rootName, path.relative(src, full));
+      pak.pak.insert(fs.readFileSync(full), { enabled: true, algo: "DEFL" }, rel);
+    }
+  }
+}
+walk(src);
+pak.update();
+'''
+    subprocess.run(
+        [
+            "flatpak", "run", "--filesystem=" + str(LAUNCHER_DIR), "--filesystem=" + str(TEMPLATE),
+            "--command=/app/node/bin/node", APP, "-e", script,
+            str(pak_format), str(MUTE_SRC), str(dest),
+        ],
+        check=True,
+    )
+    print(f"Installed {MUTE_PAK}.", flush=True)
+
+
+def pack_model(source: Path, dest: Path) -> None:
+    """Pack a zzplayas model folder, skipping its node_modules."""
+    files = [
+        path for path in source.rglob("*")
+        if path.is_file() and "node_modules" not in path.parts
+    ]
+    if not files:
+        raise SystemExit(f"Missing model source: {source}")
+    newest = max(path.stat().st_mtime for path in files)
+    if dest.exists() and dest.stat().st_mtime >= newest:
+        return
+    script = r'''
+const { Pak } = require(process.argv[1]);
+const fs = require("fs");
+const path = require("path");
+const src = process.argv[2];
+const out = process.argv[3];
+const rootName = path.basename(src);
+if (fs.existsSync(out)) fs.unlinkSync(out);
+const pak = new Pak(out);
+function walk(dir) {
+  for (const name of fs.readdirSync(dir)) {
+    if (name === "node_modules") continue;
+    const full = path.join(dir, name);
+    if (fs.statSync(full).isDirectory()) walk(full);
+    else {
+      const rel = path.join(rootName, path.relative(src, full));
+      pak.pak.insert(fs.readFileSync(full), { enabled: true, algo: "DEFL" }, rel);
+    }
+  }
+}
+walk(src);
+pak.update();
+'''
+    pak_format = TEMPLATE / "node_modules" / "modloader64_api" / "PakFormat.js"
+    subprocess.run(
+        [
+            "flatpak", "run",
+            "--filesystem=" + str(LAUNCHER_DIR),
+            "--filesystem=" + str(TEMPLATE),
+            "--command=/app/node/bin/node", APP, "-e", script,
+            str(pak_format), str(source), str(dest),
+        ],
+        check=True,
+    )
+    print(f"Packed {dest.name}.", flush=True)
+
+
+def ensure_oot_models() -> None:
+    for source, dest in OOT_MODEL_SOURCES:
+        pack_model(source, dest)
+
+
+def ensure_oot_rom() -> None:
+    dest = TEMPLATE / "roms" / OOT_ROM_NAME
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size == 32 * 1024 * 1024:
+        return
+    if not OOT_ROM_ZIP.exists():
+        raise SystemExit(f"Missing Ocarina of Time ROM: {OOT_ROM_ZIP}")
+    with zipfile.ZipFile(OOT_ROM_ZIP) as archive:
+        member = next(name for name in archive.namelist() if name.lower().endswith(".z64"))
+        dest.write_bytes(archive.read(member))
+    print(f"Installed {OOT_ROM_NAME}.", flush=True)
+
+
+def oot_hts_path() -> Path:
+    return OOT_TEXTURE_DIR / OOT_HTS_NAME
+
+
+def ensure_oot_textures() -> None:
+    path = oot_hts_path()
+    if path.is_file() and path.stat().st_size > 100_000_000:
+        return
+    raise SystemExit(f"Missing Ocarina of Time HD textures: {path}")
+
+
+def link_oot_texture(cache: Path) -> None:
+    """Give this window its own cache entry for the shared read-only pack."""
+    source = oot_hts_path()
+    dest = cache / OOT_HTS_NAME
+    if not source.is_file():
+        raise SystemExit(f"Missing Ocarina of Time HD textures: {source}")
+    same = False
+    if dest.exists() and not dest.is_symlink():
+        same = dest.stat().st_ino == source.stat().st_ino and dest.stat().st_size == source.stat().st_size
+    if dest.is_symlink() or (dest.exists() and not same):
+        dest.unlink()
+    if not dest.exists():
+        try:
+            os.link(source, dest)
+        except OSError:
+            shutil.copy2(source, dest)
+
+
+def install_launcher_pak(name: str) -> None:
+    source = LAUNCHER_DIR / name
+    if not source.exists():
+        return
+    dest = TEMPLATE / "mods" / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_mtime >= source.stat().st_mtime and dest.stat().st_size == source.stat().st_size:
+        return
+    dest.write_bytes(source.read_bytes())
+    print(f"Installed {name}.", flush=True)
+
+
+def install_character_models() -> None:
+    """Keep the four character model paks in ModLoader's mods folder."""
+    mods = TEMPLATE / "mods"
+    mods.mkdir(parents=True, exist_ok=True)
+    for name in CHARACTER_PAKS:
+        source = LAUNCHER_DIR / name
+        dest = mods / name
+        if not source.exists():
+            raise SystemExit(f"Missing character model: {source}")
+        if dest.exists() and dest.stat().st_mtime >= source.stat().st_mtime and dest.stat().st_size == source.stat().st_size:
+            continue
+        dest.write_bytes(source.read_bytes())
+        print(f"Installed {name}.", flush=True)
+
+
+def install_bundled_z64lib() -> None:
+    """Majora's Mask Online ships Z64Lib inside the pak and imports it as a package."""
+    dest = TEMPLATE / "node_modules" / "Z64Lib"
+    if (dest / "API" / "zzstatic.js").exists():
+        return
+    extractor = r'''
+const { Pak } = require(process.argv[1]);
+const fs = require("fs");
+const path = require("path");
+const pak = new Pak(process.argv[2]);
+const out = process.argv[3];
+const prefix = "MajorasMaskOnline/libs/Z64Lib/";
+const names = pak.pak.header.files.map((file) => file.filename);
+for (let index = 0; index < names.length; index += 1) {
+  if (!names[index].startsWith(prefix)) continue;
+  const target = path.join(out, names[index].slice(prefix.length));
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, pak.load(index));
+}
+'''
+    pak_format = TEMPLATE / "node_modules" / "modloader64_api" / "PakFormat.js"
+    mod_pak = TEMPLATE / "mods" / MOD_PAK
+    subprocess.run(
+        [
+            "flatpak", "run", "--command=/app/node/bin/node", APP, "-e", extractor,
+            str(pak_format), str(mod_pak), str(dest),
+        ],
+        check=True,
+    )
+    if not (dest / "API" / "zzstatic.js").exists():
+        raise SystemExit("Majora's Mask Online did not contain Z64Lib, so the mod cannot start.")
+
+
+def enable_shared_textures() -> None:
+    cache = DATA / "mupen64plus" / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    path = TEMPLATE / "emulator" / "mupen64plus.cfg"
+    cfg = path.read_text()
+    values = {
+        "txHiresEnable": "True",
+        "txHiresFullAlphaChannel": "True",
+        "txCacheSize": "400",
+        "txSaveCache": "True",
+        "txEnhancedTextureFileStorage": "False",
+        "txHiresTextureFileStorage": "False",
+        "UseNativeResolutionFactor": "1",
+        "txPath": f'"{TEXTURES}"',
+        "txCachePath": f'"{cache}"',
+    }
+    for key, value in values.items():
+        cfg = set_cfg_value(cfg, "Video-GLideN64", key, value)
+    path.write_text(cfg)
+
+
+def model_label(number: int) -> str:
+    model = PLAYER_MODELS[number]
+    return model.get("label") or model.get("costume") or f"P{number}"
+
+
+def activate_game(game_id: str) -> None:
+    """Point the shared launcher paths at Majora's Mask."""
+    global SESSION, LOBBY_FILE, LOBBY_NAME, PORT, ROM_NAME, MOD_PAK, CHARACTER_PAKS, PLAYER_MODELS, CURRENT
+    global MUTE_PAK, MUTE_SRC
+    if game_id != "mm":
+        raise SystemExit("This launcher only starts Majora's Mask.")
+    SESSION = NATIVE_MM_SESSION
+    LOBBY_FILE = LAUNCHER_DIR / "lobby.json"
+    LOBBY_NAME = "mm-local"
+    PORT = 8082
+    ROM_NAME = STOCK_ROM_NAME
+    MOD_PAK = "MajorasMaskOnline.pak"
+    MUTE_PAK = "MMCoopMuteBgm.pak"
+    MUTE_SRC = LAUNCHER_DIR / "mods" / "MMCoopMuteBgm"
+    CHARACTER_PAKS = (
+        "Child_ToonDarkMagicianGirl.pak",
+        "Child_Spongebob.pak",
+        "Child_PrincessRuto.pak",
+        "Child_Cool_Spot.pak",
+    )
+    PLAYER_MODELS = {
+        1: {"paks": ["Child_ToonDarkMagicianGirl.pak"], "costume": "Child_ToonDarkMagicianGirl"},
+        2: {"paks": ["Child_Spongebob.pak"], "costume": "Spongebob"},
+        3: {"paks": ["Child_PrincessRuto.pak"], "costume": "Child_PrincessRuto"},
+        4: {"paks": ["Child_Cool_Spot.pak"], "costume": "Child_Cool_Spot"},
+    }
+    CURRENT = {"id": "mm", "mute": True, "colors": True, "hires": False, "prefix": "MMCOOP"}
+
+
+def player_config(number: int, password: str) -> dict:
+    host = number == 1
+    # syncMode: 0 default item/quest sync, 1 time sync, 2 Groundhog Day.
+    config = {
+        "ModLoader64": {
+            "rom": ROM_NAME,
+            "patch": "",
+            "isServer": host,
+            "isClient": True,
+            "supportedConsoles": ["Mupen64Plus"],
+            "selectedConsole": "Mupen64Plus",
+            "coreOverride": "",
+        },
+        "NetworkEngine.Server": {
+            "port": PORT,
+            "udpPort": PORT,
+        },
+        "NetworkEngine.Client": {
+            "isSinglePlayer": False,
+            "forceServerOverride": True,
+            "ip": "127.0.0.1",
+            "port": PORT,
+            "lobby": LOBBY_NAME,
+            "nickname": f"P{number}",
+            "password": password,
+        },
+    }
+    if CURRENT["id"] == "oot":
+        model = PLAYER_MODELS[number]
+        config["OotOnline"] = {
+            "notifications": True,
+            "nameplates": True,
+            "keySync": True,
+            "syncMasks": True,
+            "syncBottleContents": True,
+        }
+        config["OotO_WorldEvents"] = {
+            "adultCostume": model.get("adult", ""),
+            "childCostume": model.get("child", ""),
+            "equipmentLoadout": {},
+            "voice": "",
+            "disableCostumeManager": False,
+        }
+        return config
+    config["MMOnline"] = {
+        "syncMode": 1,
+        "notifications": True,
+        "nameplates": True,
+    }
+    config["MMO_WorldEvents"] = {
+        "childCostume": PLAYER_MODELS[number]["costume"],
+        "equipmentLoadout": {},
+    }
+    return config
+
+
+def assign_controls(pads):
+    pros = [(device, name, uniq) for device, name, uniq in pads if "pro controller" in name.lower()]
+    assigned = []
+    for number in range(1, 5):
+        if number - 1 < len(pros):
+            device, name, uniq = pros[number - 1]
+            help = f"Pro Controller {number} (device {device})"
+            plugged = True
+        else:
+            device, name, uniq = -1, "Pro Controller", ""
+            help = f"Pro Controller {number} is not connected"
+            plugged = False
+        assigned.append({
+            "number": number,
+            "kind": "pad",
+            "device": device,
+            "name": name,
+            "uniq": uniq,
+            "plugged": plugged,
+            "help": help,
+            "buttons": PRO_BUTTONS,
+        })
+    return assigned
+
+
+HTC_NAME = "ZELDA MAJORA'S MASK_HIRESTEXTURES.htc"
+
+
+def player_htc(number: int) -> Path:
+    return SESSION / f"player{number}" / "cache" / HTC_NAME
+
+
+def hide_texture_caches() -> None:
+    """Keep the HTC files out of the emulator cache so startup cannot sit on a texture count."""
+    for number in range(1, 5):
+        path = player_htc(number)
+        if path.exists():
+            path.unlink()
+
+
+def node_emulator_pid(process: subprocess.Popen) -> int | None:
+    for pid in descendant_pids(process.pid):
+        try:
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"index.js" in cmd:
+            return pid
+    return None
+
+
+def namespace_pid(pid: int) -> int | None:
+    """Pid shown on the window. Flatpak puts the game in its own pid namespace."""
+    try:
+        text = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("NSpid:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[-1].isdigit():
+                return int(parts[-1])
+    return None
+
+
+def process_read_bytes(pid: int) -> int:
+    try:
+        for line in Path(f"/proc/{pid}/io").read_text().splitlines():
+            if line.startswith("read_bytes:"):
+                return int(line.split()[1])
+    except (OSError, ValueError):
+        return 0
+    return 0
+
+
+def process_cpu(pid: int) -> float:
+    try:
+        out = subprocess.check_output(["ps", "-p", str(pid), "-o", "%cpu="], text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return 0.0
+    try:
+        return float(out)
+    except ValueError:
+        return 0.0
+
+
+def discard_player_htc(number: int) -> None:
+    path = player_htc(number)
+    if path.exists():
+        path.unlink()
+    cfg_path = SESSION / f"player{number}" / "emulator" / "mupen64plus.cfg"
+    if cfg_path.exists():
+        cfg_path.write_text(set_cfg_value(cfg_path.read_text(), "Video-GLideN64", "txHiresEnable", "False"))
+
+
+def wait_for_hires_idle(process: subprocess.Popen, label: str, htc_size: int, timeout: float = 180) -> str:
+    """Wait until this instance finishes its own texture cache.
+
+    Returns ready, hung, or dead. A hang here is a blocked read of the cache,
+    which is what froze every window on the same texture number.
+    """
+    print(f"Waiting for {label} HD textures to finish loading...", flush=True)
+    deadline = time.time() + timeout
+    node = None
+    while time.time() < deadline and node is None:
+        if process.poll() is not None:
+            return "dead"
+        node = node_emulator_pid(process)
+        time.sleep(0.4)
+    if node is None:
+        print(f"{label}: emulator pid not found yet; continuing.", flush=True)
+        return "ready"
+    spiked = False
+    calm = 0
+    blocked = 0
+    last_read = process_read_bytes(node)
+    while time.time() < deadline:
+        if process.poll() is not None:
+            return "dead"
+        cpu = process_cpu(node)
+        read = process_read_bytes(node)
+        progressing = read != last_read
+        last_read = read
+        if cpu >= 45.0 or progressing:
+            if cpu >= 45.0:
+                spiked = True
+            calm = 0
+            blocked = 0
+            time.sleep(1.0)
+            continue
+        calm += 1
+        if spiked and htc_size and read + (32 << 20) < htc_size:
+            blocked += 1
+            if blocked >= 10:
+                print(f"{label}: texture load stalled. Starting without that cache.", flush=True)
+                return "hung"
+        if spiked and calm >= 4:
+            print(f"{label}: textures ready.", flush=True)
+            return "ready"
+        if calm >= 25:
+            print(f"{label}: textures ready.", flush=True)
+            return "ready"
+        time.sleep(1.0)
+    print(f"{label}: texture wait timed out; continuing anyway.", flush=True)
+    return "ready"
+
+
+def apply_ship_play_defaults(data: dict, nested: bool = False) -> None:
+    """30 fps, left stick moves, right stick looks, and the D-pad plays emotes and ocarina notes."""
+    cvars = data.setdefault("CVars", {})
+    cvars["gInterpolationFPS"] = 30
+    cvars["gMatchRefreshRate"] = 0
+    enhancements = cvars.setdefault("gEnhancements", {})
+    camera = enhancements.setdefault("Camera", {})
+    camera.setdefault("FreeLook", {})["Enable"] = 1
+    camera.setdefault("RightStick", {})["InvertYAxis"] = 0
+    first_person = camera.setdefault("FirstPerson", {})
+    first_person["RightStickEnabled"] = 1
+    first_person["MoveInFirstPerson"] = 1
+    first_person["InvertY"] = 0
+    first_person["RightStickInvertY"] = 0
+    enhancements.setdefault("Dpad", {})["DpadEquips"] = 1
+    enhancements.setdefault("Playback", {})["DpadOcarina"] = 1
+    enhancements.setdefault("Mods", {})["AlternateAssets"] = 1
+    enhancements.setdefault("Player", {})["ManualJump"] = 1
+    enhancements.setdefault("Equipment", {})["WeaponPicker"] = 1
+    graphics = enhancements.setdefault("Graphics", {})
+    graphics["ActorCullingAccountsForWidescreen"] = 1
+    graphics["FixSceneGeometrySeams"] = 1
+    graphics["IncreaseActorDrawDistance"] = 2
+    graphics["SceneLighting"] = 0
+    graphics["SunShadows"] = 1
+    settings = cvars.setdefault("gSettings", {})
+    settings["ResetBtn"] = 0
+    settings["InternalResolution"] = 1.0
+    # Nested Xwayland cannot take a 4K MSAA picture from every instance.
+    settings["MSAAValue"] = 1 if nested else 4
+    settings["TextureFilter"] = 1
+    # F11 is KWin's job. The game's own F11 is exclusive SDL fullscreen
+    # and can cover every monitor at once.
+    data.setdefault("Shortcuts", {})["Fullscreen"] = -1
+    hud = cvars.setdefault("gHudEditor", {})
+    for name in ("CLeft", "CDown", "CRight", "B"):
+        hud.setdefault(name, {})["Mode"] = 1
+
+    controllers = cvars.setdefault("gSettings", {}).setdefault("Controllers", {})
+    buttons = controllers.setdefault("ButtonMappings", {})
+    # Right stick is the camera. Leave the left stick on movement and the D-pad on its own buttons.
+    for key, mapping in list(buttons.items()):
+        if mapping.get("ButtonMappingClass") != "SDLAxisDirectionToButtonMapping":
+            continue
+        if mapping.get("SDLControllerAxis") in (2, 3):
+            buttons.pop(key, None)
+
+    # Face buttons and ZR belong to the in-game translator. Keep the D-pad,
+    # sticks, shoulders, and keyboard.
+    for key, mapping in list(buttons.items()):
+        kind = mapping.get("ButtonMappingClass")
+        mask = mapping.get("Bitmask")
+        if kind == "SDLButtonToButtonMapping" and mask in (32768, 16384, 128):
+            buttons.pop(key, None)
+        elif kind == "SDLAxisDirectionToButtonMapping" and mask == 2048 and mapping.get("SDLControllerAxis") == 5:
+            buttons.pop(key, None)
+    buttons.pop("P0-B16-SDLA5-ADP", None)
+    # Same path as the shoulders: the deck turns the face buttons into the pad.
+    # Left face attacks, right face acts, top face jumps. ZR is not this axis.
+    buttons["P0-B32768-SDLB1"] = {
+        "Bitmask": 32768,
+        "ButtonMappingClass": "SDLButtonToButtonMapping",
+        "SDLControllerButton": 1,
+    }
+    buttons["P0-B16384-SDLB2"] = {
+        "Bitmask": 16384,
+        "ButtonMappingClass": "SDLButtonToButtonMapping",
+        "SDLControllerButton": 2,
+    }
+    buttons["P0-B128-SDLB3"] = {
+        "Bitmask": 128,
+        "ButtonMappingClass": "SDLButtonToButtonMapping",
+        "SDLControllerButton": 3,
+    }
+    buttons["P0-B2048-SDLB11"] = {
+        "Bitmask": 2048,
+        "ButtonMappingClass": "SDLButtonToButtonMapping",
+        "SDLControllerButton": 11,
+    }
+
+    by_mask = {}
+    for key, mapping in buttons.items():
+        mask = mapping.get("Bitmask")
+        if mask is None:
+            continue
+        by_mask.setdefault(int(mask), []).append(key)
+    port_buttons = controllers.setdefault("Port1", {}).setdefault("Buttons", {})
+    for field in list(port_buttons):
+        if field.endswith("ButtonMappingIds"):
+            port_buttons.pop(field, None)
+    for mask, keys in by_mask.items():
+        port_buttons[f"{mask}ButtonMappingIds"] = ",".join(keys) + ","
+
+
+def ship_window_config(width: int, height: int, x: int, y: int, nested: bool = False, fullscreen: bool = False) -> dict:
+    if SHIP_CONFIG_TEMPLATE.exists():
+        data = json.loads(SHIP_CONFIG_TEMPLATE.read_text())
+    else:
+        data = {}
+    window = data.setdefault("Window", {})
+    window["Width"] = width
+    window["Height"] = height
+    window["PositionX"] = x
+    window["PositionY"] = y
+    fs = window.setdefault("Fullscreen", {})
+    fs["Enabled"] = False
+    fs["Width"] = width
+    fs["Height"] = height
+    apply_ship_play_defaults(data, nested=nested)
+    return data
+
+
+def refresh_file(source: Path, dest: Path) -> None:
+    if not source.exists():
+        raise SystemExit(f"Missing {source}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size == source.stat().st_size and dest.stat().st_mtime >= source.stat().st_mtime:
+        return
+    if dest.exists() or dest.is_symlink():
+        dest.unlink()
+    shutil.copy2(source, dest)
+    dest.chmod(0o755)
+
+
+def require_profile_build() -> None:
+    if SHIP_COOP_ELF.is_file() and SHIP_COOP_ELF.stat().st_size:
+        with SHIP_COOP_ELF.open("rb") as executable:
+            with mmap.mmap(executable.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                if mapped.find(b"MM_PROFILE_SWORD") != -1:
+                    return
+    raise SystemExit("The couch build is missing. From this folder, run ./fetch-2ship.sh")
+
+
+def write_ship_player(number: int, password: str, width: int, height: int, x: int, y: int, nested: bool = False, fullscreen: bool = False) -> Path:
+    """One 2ship directory per player, so saves and windows stay separate."""
+    player = SESSION / f"player{number}"
+    player.mkdir(parents=True, exist_ok=True)
+    (player / "saves").mkdir(exist_ok=True)
+    (player / "mods").mkdir(exist_ok=True)
+    if MM_RELOADED.is_file():
+        relink(player / "mods" / "mm-reloaded.o2r", MM_RELOADED)
+    costumes = LAUNCHER_DIR / "models" / "costumes"
+    for name in ("spongebob.zobj", "ruto.zobj"):
+        if (costumes / name).is_file():
+            relink(player / "costumes" / name, costumes / name)
+    source = ship_elf_source()
+    refresh_file(source, player / "2s2h.elf")
+    relink(player / "mm.o2r", SHIP_MM_O2R)
+    relink(player / "2ship.o2r", SHIP_O2R)
+    # 2ship looks for this folder beside the exe before it will use mm.o2r.
+    relink(player / "assets", SHIP_ASSETS)
+    if SHIP_CONTROLLER_DB.exists():
+        relink(player / "gamecontrollerdb.txt", SHIP_CONTROLLER_DB)
+    (player / "2ship2harkinian.json").write_text(
+        json.dumps(ship_window_config(width, height, x, y, nested=nested, fullscreen=fullscreen), indent=2) + "\n"
+    )
+    (player / "mm-coop.json").write_text(json.dumps({
+        "host": number == 1,
+        "port": PORT,
+        "lobby": LOBBY_NAME,
+        "nickname": f"P{number}",
+        "password": password,
+        "syncMode": 1,
+        "title": f"{CURRENT['prefix']}-P{number}",
+        "muteBgm": number != 1,
+        "bundledLibs": source == SHIP_STOCK_ELF,
+    }, indent=2) + "\n")
+    return player
+
+
+def write_player(number: int, password: str, control: dict, width: int, height: int, aspect: str = "2", x: int = 0, y: int = 0, nested: bool = False, fullscreen: bool = False) -> Path:
+    if CURRENT["id"] == "mm":
+        return write_ship_player(number, password, width, height, x, y, nested=nested, fullscreen=fullscreen)
+    player = SESSION / f"player{number}"
+    player.mkdir(parents=True, exist_ok=True)
+    (player / "saves").mkdir(exist_ok=True)
+    (player / "cache").mkdir(exist_ok=True)
+    if CURRENT["id"] == "oot" and CURRENT["hires"]:
+        link_oot_texture(player / "cache")
+    relink(player / "roms", TEMPLATE / "roms")
+    relink(player / "cores", TEMPLATE / "cores")
+    relink(player / "mods", TEMPLATE / "mods")
+    relink(player / "node_modules", TEMPLATE / "node_modules")
+    relink(player / "hires_texture", TEXTURES)
+
+    emu = player / "emulator"
+    emu.mkdir(exist_ok=True)
+    for source in (TEMPLATE / "emulator").iterdir():
+        if source.name == "mupen64plus.cfg":
+            continue
+        relink(emu / source.name, source)
+
+    cfg = (TEMPLATE / "emulator" / "mupen64plus.cfg").read_text()
+    cfg = strip_input_sections(cfg)
+    tx_path = str(player / "hires_texture")
+    cache_path = str(player / "cache")
+    updates = {
+        "Video-General": {
+            "Fullscreen": "False",
+            "ScreenWidth": str(width),
+            "ScreenHeight": str(height),
+        },
+        "Video-GLideN64": {
+            "configVersion": "29",
+            "UseNativeResolutionFactor": "2",
+            "MultiSampling": "4",
+            "MaxAnisotropy": "16",
+            "enableHalosRemoval": "True",
+            "CorrectTexrectCoords": "1",
+            "AspectRatio": aspect,
+            "EnableOverscan": "False",
+            "OverscanNtscTop": "0",
+            "OverscanNtscBottom": "0",
+            "OverscanNtscLeft": "0",
+            "OverscanNtscRight": "0",
+            "txHiresEnable": "True" if CURRENT["hires"] else "False",
+            "txHiresFullAlphaChannel": "True",
+            "txCacheSize": "400",
+            "txSaveCache": "False",
+            "txCacheCompression": "True",
+            "txEnhancedTextureFileStorage": "False",
+            "txHiresTextureFileStorage": "True" if CURRENT["id"] == "oot" and CURRENT["hires"] else "False",
+            "BackgroundsMode": "0" if CURRENT["id"] == "oot" else "1",
+            "txPath": f'"{tx_path}"',
+            "txCachePath": f'"{cache_path}"',
+        },
+        "Audio-SDL": {
+            "VOLUME_CONTROL_TYPE": "1",
+            "VOLUME_DEFAULT": "80",
+        },
+    }
+    for section, keys in updates.items():
+        for key, value in keys.items():
+            cfg = set_cfg_value(cfg, section, key, value)
+    buttons = dict(control["buttons"])
+    buttons.setdefault("AnalogDeadzone", "4096,4096")
+    buttons.setdefault("AnalogPeak", "32768,32768")
+    buttons.setdefault("Mempak switch", "")
+    buttons.setdefault("Rumblepak switch", "")
+    blocks = [
+        control_block(1, control.get("plugged", True), 0, control["device"], control["name"], buttons),
+    ]
+    for extra in range(2, 5):
+        blocks.append(control_block(extra, False, 0, -1, "", {}))
+    cfg = cfg.rstrip() + "\n\n" + "\n\n".join(blocks) + "\n"
+    (emu / "mupen64plus.cfg").write_text(cfg)
+
+    (player / "ModLoader64-config.json").write_text(json.dumps(player_config(number, password), indent=2) + "\n")
+    enabled = set(PLAYER_MODELS[number]["paks"])
+    load_order = {MOD_PAK: True}
+    for pak in CHARACTER_PAKS:
+        load_order[pak] = pak in enabled
+    if CURRENT["colors"]:
+        load_order[COLOR_PAK] = COLOR_PAK in enabled
+    if CURRENT["mute"]:
+        load_order[MUTE_PAK] = True
+    (player / "load_order.json").write_text(json.dumps({"loadOrder": load_order}, indent=2) + "\n")
+    return player
+
+
+def port_open(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.2)
+        try:
+            sock.connect(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def pad_path(number: int) -> Path:
+    return SESSION / f"player{number}" / "pad-uniq"
+
+
+def write_pad_file(number: int, uniq: str) -> Path:
+    path = pad_path(number)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text((uniq or "").strip().lower() + "\n")
+    return path
+
+
+def read_pad_file(number: int) -> str:
+    try:
+        return pad_path(number).read_text(errors="replace").strip().lower()
+    except OSError:
+        return ""
+
+
+def connected_uniqs() -> set[str]:
+    """Bluetooth addresses of pads the kernel can see right now."""
+    found = set()
+    for root in (Path("/sys/class/hidraw"), Path("/sys/class/input")):
+        if not root.is_dir():
+            continue
+        for node in root.iterdir():
+            if not (node.name.startswith("hidraw") or node.name.startswith("event")):
+                continue
+            uniq = hid_uniq(node.name)
+            if uniq:
+                found.add(uniq.lower())
+    return found
+
+
+def pro_event_devices() -> list[tuple[Path, str, str]]:
+    """Button interfaces for connected Pro Controllers. The IMU node is skipped."""
+    root = Path("/sys/class/input")
+    found = []
+    if not root.is_dir():
+        return found
+    for node in root.iterdir():
+        if not node.name.startswith("event"):
+            continue
+        try:
+            name = (node / "device" / "name").read_text(errors="replace").strip()
+        except OSError:
+            continue
+        if name.lower() != "pro controller":
+            continue
+        uniq = hid_uniq(node.name)
+        dev = Path("/dev/input") / node.name
+        if uniq and dev.exists():
+            found.append((dev, uniq.lower(), name))
+    return found
+
+
+class PadCaptureCancelled(Exception):
+    pass
+
+
+def capture_pad_press(timeout: float = 25.0, cancel: threading.Event | None = None) -> str:
+    """Return the Bluetooth address of the next Pro Controller button press.
+
+    Event devices are opened read-only and are not grabbed, so a game that
+    already has the pad keeps receiving it.
+    """
+    event = struct.Struct("@llHHi")
+    deadline = time.time() + timeout
+    opened: dict[int, str] = {}
+    denied = False
+    try:
+        while time.time() < deadline:
+            if cancel is not None and cancel.is_set():
+                raise PadCaptureCancelled()
+            known = set(opened.values())
+            for dev, uniq, _name in pro_event_devices():
+                if uniq in known:
+                    continue
+                try:
+                    fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+                except PermissionError:
+                    denied = True
+                    continue
+                except OSError:
+                    continue
+                while True:
+                    try:
+                        if not os.read(fd, 4096):
+                            break
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+                opened[fd] = uniq
+                known.add(uniq)
+            if not opened:
+                time.sleep(0.2)
+                continue
+            readable, _, _ = select.select(list(opened), [], [], 0.2)
+            for fd in readable:
+                try:
+                    data = os.read(fd, event.size * 32)
+                except OSError:
+                    os.close(fd)
+                    opened.pop(fd, None)
+                    continue
+                if not data:
+                    os.close(fd)
+                    opened.pop(fd, None)
+                    continue
+                for offset in range(0, len(data) - event.size + 1, event.size):
+                    _sec, _usec, kind, _code, value = event.unpack_from(data, offset)
+                    if kind == 1 and value == 1:
+                        return opened[fd]
+        if denied and not opened:
+            raise SystemExit("Could not read /dev/input, so the controller button could not be captured.")
+        raise SystemExit("No controller button was pressed.")
+    finally:
+        for fd in opened:
+            os.close(fd)
+
+
+def launch_2ship(player: Path, x: int, y: int, log_file: Path, title: str, mute_bgm: bool,
+                 pad_uniq: str, pad_file: Path | None, display: str = "",
+                 session_fd: int | None = None) -> subprocess.Popen:
+    spec = json.loads((player / "mm-coop.json").read_text())
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log = log_file.open("w")
+    env = os.environ.copy()
+    env.pop("APPIMAGE", None)
+    env.pop("APPDIR", None)
+    env["SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS"] = "0"
+    if display:
+        # Nested compositor: same as Wind Waker HD. Exclusive SDL
+        # fullscreen on that X display is what killed the last launch.
+        env["SDL_VIDEODRIVER"] = "x11"
+        env["DISPLAY"] = display
+        env["QT_QPA_PLATFORM"] = "xcb"
+        env.pop("WAYLAND_DISPLAY", None)
+        env.pop("SDL_VIDEO_WINDOW_POS", None)
+    else:
+        env["SDL_VIDEO_WINDOW_POS"] = f"{x},{y}"
+    for variable in ("MM_PROFILE_SAVES", "MM_PROFILE_SLOT", "MM_PROFILE_NAME", "MM_PROFILE_MODEL",
+                     "MM_PROFILE_SWORD", "MM_PROFILE_SHIELD"):
+        env.pop(variable, None)
+    env["SHIP_HOME"] = str(player)
+    env["MM_PROFILE_ROOT"] = str(mm_profiles.PROFILE_ROOT)
+    env["MM_COSTUME_CATALOG"] = str(mm_costumes.CATALOG)
+    env["MM_COOP_HIDE_MENU"] = "1"
+    env["MM_COOP_MUTE_BGM"] = "1" if mute_bgm else "0"
+    env["MM_COOP_TITLE"] = title
+    env["MM_COOP_HOST"] = "1" if spec["host"] else "0"
+    env["MM_COOP_PORT"] = str(spec["port"])
+    env["MM_COOP_LOBBY"] = spec["lobby"]
+    env["MM_COOP_NICK"] = spec["nickname"]
+    env["MM_COOP_PASSWORD"] = spec["password"]
+    env["MM_COOP_SYNC"] = str(spec["syncMode"])
+    grass = LAUNCHER_DIR / "grassmaps"
+    if grass.is_dir() and any(grass.glob("scene_*.bin")):
+        env["MM_GRASS_DIR"] = str(grass)
+    # 2ship reads the pad itself. The library only hides the other players' controllers.
+    library = preload_library() if pad_file is not None or pad_uniq else None
+    if library is not None:
+        env["LD_PRELOAD"] = str(library)
+        if pad_file is not None:
+            env["MM_COOP_PAD_FILE"] = str(pad_file)
+        if pad_uniq:
+            env["MM_COOP_PAD_UNIQ"] = pad_uniq
+    if spec.get("bundledLibs"):
+        env["LD_LIBRARY_PATH"] = str(SHIP_LIB_DIR) + (
+            ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else ""
+        )
+    return subprocess.Popen(
+        [str(player / "2s2h.elf")],
+        cwd=player,
+        env=env,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        pass_fds=() if session_fd is None else (session_fd,),
+    )
+
+
+def launch(player: Path, width: int, height: int, x: int, y: int, log_file: Path, title: str, mute_bgm: bool, pad_uniq: str, pad_file: Path | None = None, display: str = "") -> subprocess.Popen:
+    if CURRENT["id"] == "mm":
+        return launch_2ship(player, x, y, log_file, title, mute_bgm, pad_uniq, pad_file, display=display)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log = log_file.open("w")
+    mute = "1" if mute_bgm else "0"
+    library = preload_library() if pad_file is not None or pad_uniq else None
+    follow = ""
+    if library is not None:
+        parts = []
+        if pad_file is not None:
+            parts.append(f"export MM_COOP_PAD_FILE={shlex_quote(str(pad_file))} && ")
+        if pad_uniq:
+            parts.append(f"export MM_COOP_PAD_UNIQ={shlex_quote(pad_uniq)} && ")
+        parts.append(f"export LD_PRELOAD={shlex_quote(str(library))} && ")
+        follow = "".join(parts)
+    inner = (
+        f"cd {shlex_quote(str(player))} && "
+        "export MM_COOP_HIDE_MENU=1 && "
+        f"export MM_COOP_MUTE_BGM={mute} && "
+        f"{follow}"
+        f"export MM_COOP_TITLE={shlex_quote(title)} && "
+        "exec /app/node/bin/node --max-old-space-size=4096 "
+        f"{shlex_quote(str(TEMPLATE / 'src' / 'index.js'))} "
+        f"--ScreenWidth {width} --ScreenHeight {height}"
+    )
+    cmd = [
+        "flatpak", "run",
+        "--command=sh",
+        f"--filesystem={library or PAD_RECONNECT_SO}",
+        "--env=MM_COOP_HIDE_MENU=1",
+        f"--env=MM_COOP_MUTE_BGM={mute}",
+        f"--env=MM_COOP_TITLE={title}",
+        "--env=SDL_VIDEODRIVER=x11",
+        f"--env=SDL_VIDEO_WINDOW_POS={x},{y}",
+        "--env=LD_LIBRARY_PATH=/app/lib",
+        f"--env=DISPLAY={os.environ.get('DISPLAY', ':0')}",
+        APP,
+        "-c",
+        inner,
+    ]
+    return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def shlex_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def descendant_pids(pid: int) -> set:
+    found = {pid}
+    stack = [pid]
+    while stack:
+        current = stack.pop()
+        try:
+            children = Path(f"/proc/{current}/task/{current}/children").read_text().split()
+        except OSError:
+            continue
+        for child in children:
+            if child.isdigit():
+                child_pid = int(child)
+                if child_pid not in found:
+                    found.add(child_pid)
+                    stack.append(child_pid)
+    return found
+
+
+def window_ids(root_pid: int) -> list[int]:
+    ids = []
+    for pid in sorted(descendant_pids(root_pid)):
+        ids.append(pid)
+        inner = namespace_pid(pid)
+        if inner and inner not in ids:
+            ids.append(inner)
+    return ids
+
+
+F11_KEY = 16777274
+MAJORA_F11 = ["kwin", "Majora Toggle Game Fullscreen", "KWin", "Toggle Majora's Mask game fullscreen"]
+
+
+def f11_owner() -> list[str]:
+    result = mm_share.qdbus("org.kde.kglobalaccel", "/kglobalaccel", "org.kde.KGlobalAccel.action", str(F11_KEY))
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip())
+    return result.stdout.strip().splitlines()
+
+
+def set_f11(action: list[str], assigned: bool) -> None:
+    result = subprocess.run(
+        ["gdbus", "call", "--session", "--dest", "org.kde.kglobalaccel",
+         "--object-path", "/kglobalaccel", "--method", "org.kde.KGlobalAccel.setForeignShortcut",
+         json.dumps(action), f"[{F11_KEY}]" if assigned else "[]"],
+        capture_output=True, text=True, timeout=3,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip())
+
+
+def tile_slots(slots, cover=None, *, alternate=None, view_token="", expanded=False) -> str:
+    """Apply a desktop layout and return the token KWin logs when it is ready."""
+    token = f"MMCOOP_LAYOUT_{os.getpid()}_{time.monotonic_ns()}"
+    script = """
+let slots = __SLOTS__;
+let alternate = __ALTERNATE__;
+let expanded = __EXPANDED__;
+const viewToken = __VIEW_TOKEN__;
+const cover = __COVER__;
+const token = __TOKEN__;
+let reported = false;
+let polls = 0;
+const timer = new QTimer();
+function matches(w, slot) {
+  return slot.pids.indexOf(Number(w.pid)) >= 0 ||
+    (slot.title && String(w.caption || "").indexOf(slot.title) >= 0);
+}
+function at(w, slot) {
+  const g = w.frameGeometry;
+  // XWayland windows can round by one logical pixel on a scaled output.
+  return Math.abs(g.x - slot.x) <= 1 && Math.abs(g.y - slot.y) <= 1 &&
+    Math.abs(g.width - slot.w) <= 1 && Math.abs(g.height - slot.h) <= 1;
+}
+function place() {
+  const windows = workspace.windowList();
+  const shade = cover && windows.find(w => matches(w, cover));
+  if (cover && !shade) return;
+  if (shade) {
+    shade.noBorder = true;
+    shade.keepAbove = true;
+    if (!at(shade, cover))
+      shade.frameGeometry = { x: cover.x, y: cover.y, width: cover.w, height: cover.h };
+  }
+  let ready = !cover || (!shade.minimized && at(shade, cover));
+  for (const slot of slots) {
+    const w = windows.find(w => w.normalWindow && matches(w, slot));
+    if (!w) {
+      ready = false;
+      continue;
+    }
+    if (w.fullScreen) w.fullScreen = false;
+    w.noBorder = true;
+    w.keepAbove = false;
+    w.keepBelow = false;
+    if (w.tile) w.tile = null;
+    if (!at(w, slot))
+      w.frameGeometry = { x: slot.x, y: slot.y, width: slot.w, height: slot.h };
+    ready = ready && !w.minimized && at(w, slot) && !w.fullScreen;
+  }
+  if (shade) {
+    workspace.raiseWindow(shade);
+    const stack = workspace.stackingOrder;
+    const shadeIndex = stack.findIndex(w => matches(w, cover));
+    ready = ready && shadeIndex >= 0 && !stack.slice(shadeIndex + 1).some(
+      w => slots.some(slot => matches(w, slot)) && !w.minimized
+    );
+  }
+  if (!ready && ++polls === 12) {
+    const targets = slots.concat(cover ? [cover] : []);
+    for (const slot of targets) {
+      const w = windows.find(w => matches(w, slot));
+      if (!w) {
+        print("Waiting for " + slot.title + " to map");
+        continue;
+      }
+      const g = w.frameGeometry;
+      print("Waiting for " + slot.title + " at " + slot.x + "," + slot.y + " " + slot.w + "x" + slot.h +
+        "; current " + g.x + "," + g.y + " " + g.width + "x" + g.height +
+        " fullscreen=" + w.fullScreen + " normal=" + w.normalWindow);
+    }
+  }
+  if (ready && !reported) {
+    print(token);
+    reported = true;
+    timer.stop();
+    if (cover) workspace.windowAdded.disconnect(place);
+  }
+}
+if (cover) workspace.windowAdded.connect(place);
+timer.interval = 100;
+timer.timeout.connect(place);
+timer.start();
+place();
+registerShortcut("Majora Toggle Game Fullscreen", "Toggle Majora's Mask game fullscreen", "F11", function() {
+  const w = workspace.activeWindow;
+  if (!w || !w.normalWindow || (cover && workspace.windowList().some(window => matches(window, cover)))) return;
+  if (!alternate || !slots.some(slot => matches(w, slot))) return;
+  const previous = slots;
+  slots = alternate;
+  alternate = previous;
+  expanded = !expanded;
+  place();
+  print(viewToken + (expanded ? " expanded" : " windowed"));
+});
+""".replace("__SLOTS__", json.dumps(slots)).replace("__COVER__", json.dumps(cover)).replace(
+        "__TOKEN__", json.dumps(token)
+    ).replace("__ALTERNATE__", json.dumps(alternate)).replace(
+        "__VIEW_TOKEN__", json.dumps(view_token)
+    ).replace("__EXPANDED__", json.dumps(expanded))
+    # Keep generated scripts out of the install and give each load its own path.
+    with tempfile.TemporaryDirectory(prefix="mm-coop-tile-") as tmp:
+        path = Path(tmp) / "tile.js"
+        path.write_text(script)
+        unload_tile_script()
+        loaded = mm_share.qdbus(
+            "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript", str(path), "mm-coop-tile"
+        )
+        script_id = loaded.stdout.strip()
+        if loaded.returncode or not script_id.isdigit():
+            raise RuntimeError(f"KWin could not load the layout: {loaded.stderr.strip() or script_id}")
+        started = mm_share.qdbus("org.kde.KWin", f"/Scripting/Script{script_id}", "org.kde.kwin.Script.run")
+        if started.returncode:
+            raise RuntimeError(f"KWin could not run the layout: {started.stderr.strip()}")
+    return token
+
+
+def layout_applied(token: str) -> bool:
+    result = subprocess.run(
+        ["journalctl", "--user", "--since", "-35s", "-o", "cat", "--grep", token],
+        capture_output=True, text=True, timeout=2, check=False,
+    )
+    return token in result.stdout
+
+
+def lobby_connection(host_pid: int, guest_pid: int, port: int) -> str | None:
+    """Find a loopback connection owned by both game processes."""
+    def socket_inodes(pid):
+        inodes = set()
+        for fd in Path(f"/proc/{pid}/fd").iterdir():
+            try:
+                target = os.readlink(fd)
+            except FileNotFoundError:
+                continue
+            if target.startswith("socket:["):
+                inodes.add(target[8:-1])
+        return inodes
+
+    try:
+        host_sockets = socket_inodes(host_pid)
+        guest_sockets = socket_inodes(guest_pid)
+        rows = Path(f"/proc/{guest_pid}/net/tcp").read_text().splitlines()[1:]
+    except FileNotFoundError:
+        return None
+    endpoint = f"0100007F:{port:04X}"
+    host_peers = set()
+    guest_peers = {}
+    for row in rows:
+        fields = row.split()
+        local, remote, state, inode = fields[1], fields[2], fields[3], fields[9]
+        if state != "01":
+            continue
+        if inode in host_sockets and local == endpoint:
+            host_peers.add(remote)
+        if inode in guest_sockets and remote == endpoint:
+            guest_peers[local] = inode
+    return next((inode for peer, inode in guest_peers.items() if peer in host_peers), None)
+
+
+def stop_one(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            process.kill()
+        process.wait(timeout=2)
+
+
+def unload_tile_script():
+    subprocess.run(
+        ["qdbus6", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", "mm-coop-tile"],
+        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+    )
+
+
+class Session:
+    """One local lobby. Players can be restarted or rebound on their own."""
+
+    def __init__(self, shared_window: bool = False) -> None:
+        self.shared_window = shared_window
+        self.session_lock_file = None
+        self.lock = threading.Lock()
+        self.count = 0
+        self.password = ""
+        self.plans: list[dict] = []
+        self.slots: list[dict] = []
+        self.processes: dict[int, subprocess.Popen] = {}
+        self.hires_ok = True
+        self.cancel = False
+        self.on_status = None
+        self.share: mm_share.ShareWindow | None = None
+        self.hold_watch: mm_share.StartHoldWatch | None = None
+        self._changing = threading.RLock()
+        self.desktop_screen = None
+        self._expanded = False
+        self._view_token = ""
+        self._view_since = ""
+        self._join_cover: subprocess.Popen | None = None
+        self._previous_f11: list[str] = []
+
+    def _log(self, message: str) -> None:
+        print(message, flush=True)
+        callback = self.on_status
+        if callback is not None:
+            callback(message)
+
+    def _require_install(self) -> None:
+        missing = []
+        if CURRENT["id"] == "mm":
+            if not ship_elf_source().exists():
+                missing.append("2s2h.elf")
+            if not SHIP_MM_O2R.exists():
+                missing.append("mm.o2r")
+            if not SHIP_O2R.exists():
+                missing.append("2ship.o2r")
+            if not SHIP_ASSETS.is_dir():
+                missing.append("2ship assets")
+            if ship_elf_source() == SHIP_STOCK_ELF and not SHIP_LIB_DIR.is_dir():
+                missing.append("2ship libraries")
+        else:
+            if not (TEMPLATE / "roms" / OOT_ROM_NAME).exists():
+                missing.append(OOT_ROM_NAME)
+            if CURRENT["hires"] and not oot_hts_path().is_file():
+                missing.append("HD textures")
+        if CURRENT["id"] != "mm":
+            if not (TEMPLATE / "mods" / MOD_PAK).exists() and not (LAUNCHER_DIR / MOD_PAK).exists():
+                missing.append(MOD_PAK)
+            for name in CHARACTER_PAKS:
+                if not (LAUNCHER_DIR / name).exists():
+                    missing.append(name)
+        if missing:
+            raise SystemExit("Missing install pieces: " + ", ".join(missing))
+
+    def _layout(self, count: int, *, expanded=None):
+        if self.share is not None and self.share.screen["w"]:
+            origin_x, origin_y = 0, 0
+            width, height = self.share.screen["w"], self.share.screen["h"]
+        else:
+            screen = self.desktop_screen or play_screen()
+            origin_x, origin_y = screen["x"], screen["y"]
+            width, height = screen["w"], screen["h"]
+            if expanded is None:
+                expanded = self._expanded
+            if self.desktop_screen is not None and not expanded:
+                margin_y = height // 20
+                origin_y += margin_y
+                height -= 2 * margin_y
+        left_w, top_h = width // 2, height // 2
+        if count <= 1:
+            slots_xy = [(origin_x, origin_y, width, height)]
+            aspect = "1"
+            layout = "one window"
+        elif count == 2:
+            slots_xy = [
+                (origin_x, origin_y, width, top_h),
+                (origin_x, origin_y + top_h, width, height - top_h),
+            ]
+            aspect = "1"
+            layout = "top and bottom"
+        elif count == 3:
+            slots_xy = [
+                (origin_x, origin_y, width, top_h),
+                (origin_x, origin_y + top_h, left_w, height - top_h),
+                (origin_x + left_w, origin_y + top_h, width - left_w, height - top_h),
+            ]
+            aspect = "1"
+            layout = "one on top, two beneath"
+        else:
+            slots_xy = [
+                (origin_x, origin_y, left_w, top_h),
+                (origin_x + left_w, origin_y, width - left_w, top_h),
+                (origin_x, origin_y + top_h, left_w, height - top_h),
+                (origin_x + left_w, origin_y + top_h, width - left_w, height - top_h),
+            ][:count]
+            aspect = "2"
+            layout = "2x2"
+        return width, height, slots_xy, aspect, layout
+
+    def prepare(self, count: int, game: str = "mm") -> None:
+        self.game_id = game
+        activate_game(game)
+        self._require_install()
+        ensure_pad_reconnect()
+        if game != "mm":
+            install_launcher_pak(MOD_PAK)
+            install_character_models()
+            if CURRENT["mute"]:
+                install_mute_mod()
+        password = lobby_password()
+        self.desktop_screen = play_screen() if game == "mm" and not self._nested() else None
+        self._expanded = True
+        self._view_token = f"MMCOOP_VIEW_{os.getpid()}_{time.monotonic_ns()}"
+        self._view_since = f"@{int(time.time())}"
+        width, height, slots_xy, aspect, layout = self._layout(count)
+        if CURRENT["id"] == "oot" or (not CURRENT["hires"] and count != 2):
+            aspect = "1"
+        controls = assign_controls(list_sdl_pads())
+        plans = []
+        slots = []
+        textures = "HD textures on" if CURRENT["hires"] else "HD textures off"
+        self._log(f"Lobby {LOBBY_NAME} on 127.0.0.1:{PORT} ({width}x{height}, {layout}, {textures})")
+        for control, (x, y, window_w, window_h) in zip(controls, slots_xy):
+            number = control["number"]
+            player = write_player(number, password, control, window_w, window_h, aspect, x, y)
+            write_pad_file(number, control.get("uniq", ""))
+            title = f"{CURRENT['prefix']}-P{number}"
+            plans.append({
+                "number": number,
+                "player": player,
+                "control": control,
+                "x": x,
+                "y": y,
+                "w": window_w,
+                "h": window_h,
+                "title": title,
+                "mute": number != 1,
+                "aspect": aspect,
+            })
+            slots.append({"title": title, "pids": [], "x": x, "y": y, "w": window_w, "h": window_h})
+            model = "" if game == "mm" else f" ({model_label(number)})"
+            self._log(f"  P{number}: {control['help']} at {window_w}x{window_h}{model}")
+        if CURRENT["hires"]:
+            hide_texture_caches()
+        with self.lock:
+            self.count = count
+            self.password = password
+            self.plans = plans
+            self.slots = slots
+            self.hires_ok = CURRENT["hires"]
+            self.processes = {}
+
+    def start(self, count: int, game: str = "mm") -> None:
+        with self._changing:
+            self._start(count, game)
+
+    def _start(self, count: int, game: str) -> None:
+        if self.any_alive() or self.session_lock_file is not None:
+            raise SystemExit("A session is already running.")
+        if game == "mm":
+            require_profile_build()
+            mm_profiles.seed_test_profiles()
+        self.cancel = False
+        self.game_id = game
+        activate_game(game)
+        if game == "mm":
+            SESSION.mkdir(parents=True, exist_ok=True)
+            lock_file = (SESSION / ".launcher.lock").open("a")
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                lock_file.close()
+                raise SystemExit("Another Majora's Mask session is already running.")
+            self.session_lock_file = lock_file
+        try:
+            if game == "mm":
+                mm_costumes.refresh_costumes()
+                mm_costumes.refresh_equipment()
+            if port_open(PORT):
+                raise SystemExit(f"Port {PORT} is already in use. Close the existing session and try again.")
+            if game == "mm" and (self.shared_window or count > 1):
+                if self.shared_window:
+                    self._claim_f11()
+                self.share = mm_share.ShareWindow(SESSION, desktop=self.shared_window)
+                self.share.start(self._log)
+            else:
+                self.share = None
+            self.prepare(count, game)
+            if self.cancel:
+                self.stop_all()
+                return
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            if self.desktop_screen is not None:
+                self._claim_f11()
+            self._tile()
+            if self._previous_f11:
+                try:
+                    set_f11(MAJORA_F11, True)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                    self._log(f"Could not assign F11: {error}")
+            for index in range(len(self.plans)):
+                if self.cancel:
+                    self.stop_all()
+                    return
+                self._bring_up(index, wait_port=(index == 0))
+            self._start_hold_watch()
+            if not self.cancel:
+                self._log(self._ready_message())
+        except SystemExit:
+            self.stop_all()
+            raise
+        except Exception:
+            self.stop_all()
+            raise
+
+    def restart_player(self, number: int) -> None:
+        with self._changing:
+            self._restart_player(number)
+
+    def _restart_player(self, number: int) -> None:
+        index = self._index(number)
+        self.cancel = False
+        self.stop_player(number)
+        if number == 1:
+            self._log("Restarting P1, the lobby host.")
+            self._wait_port_closed()
+        if self.cancel:
+            return
+        self._bring_up(index, wait_port=(number == 1))
+        if not self.cancel:
+            self._log(f"P{number} is back.")
+
+    def stop_player(self, number: int) -> None:
+        with self.lock:
+            proc = self.processes.get(number)
+        if proc is not None and proc.poll() is None:
+            stop_one(proc)
+        with self.lock:
+            if self.processes.get(number) is proc:
+                self.processes.pop(number, None)
+
+    def stop_all(self) -> None:
+        self.cancel = True
+        if self.hold_watch is not None:
+            self.hold_watch.close()
+            self.hold_watch = None
+        with self._changing:
+            try:
+                if self.processes or self.share or self.session_lock_file or self._previous_f11:
+                    self._stop_all_players()
+            finally:
+                if self.session_lock_file is not None:
+                    self.session_lock_file.close()
+                    self.session_lock_file = None
+
+    def _claim_f11(self) -> None:
+        try:
+            owner = f11_owner()
+            if owner[:2] == ["kwin", "Wind Waker window"]:
+                set_f11(owner, False)
+                self._previous_f11 = owner
+            elif owner and owner[:2] != MAJORA_F11[:2]:
+                self._log(f"F11 is already assigned to {owner[-1]}.")
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            self._log(f"Could not check F11: {error}")
+
+    def _restore_f11(self) -> None:
+        if not self._previous_f11:
+            return
+        try:
+            owner = f11_owner()
+            if owner[:2] == MAJORA_F11[:2]:
+                set_f11(owner, False)
+                owner = []
+            if not owner:
+                set_f11(self._previous_f11, True)
+            self._previous_f11 = []
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            self._log(f"Could not restore F11: {error}")
+
+    def _stop_all_players(self) -> None:
+        self._restore_f11()
+        try:
+            unload_tile_script()
+        except (OSError, subprocess.TimeoutExpired) as error:
+            self._log(f"Could not unload window layout: {error}")
+        with self.lock:
+            procs = dict(self.processes)
+        for proc in procs.values():
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    proc.terminate()
+        deadline = time.time() + 5
+        for proc in procs.values():
+            remaining = max(0, deadline - time.time())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    proc.kill()
+        with self.lock:
+            for number, proc in procs.items():
+                if self.processes.get(number) is proc:
+                    self.processes.pop(number, None)
+        if self.share is not None:
+            self.share.stop()
+            self.share = None
+
+    def any_alive(self) -> bool:
+        with self.lock:
+            procs = list(self.processes.values())
+        return any(proc.poll() is None for proc in procs)
+
+    def player_states(self) -> list[dict]:
+        connected = connected_uniqs()
+        with self.lock:
+            rows = []
+            for plan in self.plans:
+                number = plan["number"]
+                proc = self.processes.get(number)
+                uniq = (read_pad_file(number) or plan["control"].get("uniq") or "").lower()
+                alive = proc is not None and proc.poll() is None
+                rows.append({
+                    "number": number,
+                    "alive": alive,
+                    "uniq": uniq,
+                    "connected": bool(uniq) and uniq in connected,
+                })
+            return rows
+
+    def set_pad(self, number: int, uniq: str) -> None:
+        uniq = (uniq or "").strip().lower()
+        if not uniq:
+            raise SystemExit("That controller has no Bluetooth address.")
+        with self.lock:
+            if not any(plan["number"] == number for plan in self.plans):
+                raise SystemExit(f"P{number} is not in this session.")
+            for plan in self.plans:
+                if plan["number"] == number:
+                    continue
+                current = (read_pad_file(plan["number"]) or plan["control"].get("uniq") or "").lower()
+                if current and current == uniq:
+                    raise SystemExit(f"That controller is already assigned to P{plan['number']}.")
+            write_pad_file(number, uniq)
+            for plan in self.plans:
+                if plan["number"] == number:
+                    plan["control"]["uniq"] = uniq
+                    plan["control"]["plugged"] = True
+                    break
+
+    def _index(self, number: int) -> int:
+        with self.lock:
+            for index, plan in enumerate(self.plans):
+                if plan["number"] == number:
+                    return index
+        raise SystemExit(f"P{number} is not in this session.")
+
+    def _ready_message(self) -> str:
+        extra = (
+            " Hold Start 5 seconds on an unused Pro Controller to add that player."
+            " Hold Start 5 seconds on a joined player's pad to drop them."
+        )
+        if self.on_status is None:
+            if self.count == 1:
+                return "One game is up in one window." + extra + " Ctrl+C stops it."
+            if self.count == 2:
+                return "Two games are stacked top and bottom." + extra + " Ctrl+C stops both."
+            if self.count == 3:
+                return "Three games: one on top, two beneath." + extra + " Ctrl+C stops them."
+            return "Four games are tiled in a 2×2 grid." + extra + " Ctrl+C stops them."
+        if self.count == 1:
+            return "One game is up in one window." + extra
+        if self.count == 2:
+            return "Two games are stacked top and bottom." + extra
+        if self.count == 3:
+            return "Three games: one on top, two beneath." + extra
+        return "Four games are tiled in a 2×2 grid." + extra
+
+    def _wait_port_closed(self, timeout: float = 8) -> None:
+        deadline = time.time() + timeout
+        while port_open(PORT) and time.time() < deadline:
+            if self.cancel:
+                return
+            time.sleep(0.2)
+
+    def _wait_for_port(self, process: subprocess.Popen, number: int) -> None:
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            if self.cancel:
+                return
+            if port_open(PORT):
+                return
+            if process.poll() is not None:
+                raise SystemExit(f"Host exited before the lobby opened.\n{self._log_tail(number)}")
+            time.sleep(0.4)
+        raise SystemExit(f"Lobby port {PORT} did not open.\n{self._log_tail(number)}")
+
+    def _wait_for_profile_menu(self, process: subprocess.Popen, number: int) -> None:
+        deadline = time.monotonic() + 20
+        while not self.cancel and time.monotonic() < deadline:
+            log = self._log_tail(number)
+            for line in log.splitlines():
+                if line.startswith("MM_PROFILE_ERROR:"):
+                    raise SystemExit(line.partition(":")[2].strip())
+            if process.poll() is not None:
+                raise SystemExit(f"P{number} exited while loading the profile.\n{log}")
+            if "MM_PROFILE_PICKER_READY" in log:
+                return
+            time.sleep(0.15)
+        if not self.cancel:
+            raise SystemExit(f"P{number} did not finish loading the profile.\n{self._log_tail(number)}")
+
+    def _log_tail(self, number: int) -> str:
+        path = LOG_DIR / f"player{number}.log"
+        try:
+            return path.read_text(errors="replace")[-2000:]
+        except OSError:
+            return ""
+
+    def _nested(self) -> bool:
+        return CURRENT["id"] == "mm" and self.share is not None and bool(self.share.display)
+
+    def _sync_window_mode(self) -> None:
+        if self.desktop_screen is None:
+            return
+        try:
+            result = subprocess.run(
+                ["journalctl", "--user", "--since", self._view_since,
+                 "-n", "1", "-o", "cat", "--grep", self._view_token],
+                capture_output=True, text=True, timeout=2, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            self._log(f"Could not read the current window size: {error}")
+            return
+        line = result.stdout.strip()
+        if line:
+            self._expanded = line.endswith(" expanded")
+            self._relayout()
+
+    def _desktop_layout(self, cover=None) -> str:
+        with self.lock:
+            slots = [dict(slot) for slot in self.slots]
+            alternate = None
+            if self.desktop_screen is not None:
+                _, _, geometry, _, _ = self._layout(len(slots), expanded=not self._expanded)
+                ordered = sorted(zip(self.plans, slots), key=lambda pair: pair[0]["number"])
+                alternate = [
+                    dict(slot, x=x, y=y, w=w, h=h)
+                    for (_, slot), (x, y, w, h) in zip(ordered, geometry)
+                ]
+        return tile_slots(slots, cover, alternate=alternate, view_token=self._view_token, expanded=self._expanded)
+
+    def _tile(self) -> None:
+        if self._nested() or self._join_cover is not None:
+            return
+        try:
+            self._desktop_layout()
+        except Exception as error:
+            self._log(f"Window tiling skipped: {error}")
+
+    def _place(self, index: int, proc: subprocess.Popen) -> None:
+        pids = window_ids(proc.pid)
+        with self.lock:
+            if index < len(self.slots):
+                self.slots[index]["pids"] = pids
+        self._tile()
+
+    def _refresh_device(self, plan: dict) -> None:
+        control = plan["control"]
+        number = plan["number"]
+        uniq = (read_pad_file(number) or control.get("uniq") or "").strip().lower()
+        control["uniq"] = uniq
+        write_pad_file(number, uniq)
+        if not uniq:
+            control["device"] = -1
+            control["name"] = "Pro Controller"
+            control["plugged"] = False
+            control["help"] = f"Pro Controller {number} is not connected"
+            return
+        pads = list_sdl_pads()
+        match = next((pad for pad in pads if pad[2].lower() == uniq), None)
+        if match is not None:
+            control["device"] = match[0]
+            control["name"] = match[1]
+        elif pads:
+            control["device"] = pads[0][0]
+            control["name"] = "Pro Controller"
+        else:
+            control["device"] = 0
+            control["name"] = "Pro Controller"
+        control["plugged"] = True
+        control["help"] = f"Pro Controller {number} (device {control['device']})"
+
+    def _spawn(self, plan: dict, hires: bool) -> subprocess.Popen:
+        number = plan["number"]
+        self._refresh_device(plan)
+        nested = self._nested()
+        player = write_player(
+            number,
+            self.password,
+            plan["control"],
+            plan["w"],
+            plan["h"],
+            plan["aspect"],
+            plan["x"],
+            plan["y"],
+            nested=nested,
+            fullscreen=False,
+        )
+        if not hires:
+            discard_player_htc(number)
+        plan["player"] = player
+        pad_file = write_pad_file(number, plan["control"].get("uniq", ""))
+        display = self.share.display if self.share is not None else ""
+        if CURRENT["id"] == "mm":
+            return launch_2ship(
+                player, plan["x"], plan["y"], LOG_DIR / f"player{number}.log", plan["title"],
+                plan["mute"], plan["control"].get("uniq", ""), pad_file, display=display,
+                session_fd=self.session_lock_file.fileno() if self.session_lock_file is not None else None,
+            )
+        return launch(
+            player,
+            plan["w"],
+            plan["h"],
+            plan["x"],
+            plan["y"],
+            LOG_DIR / f"player{number}.log",
+            plan["title"],
+            plan["mute"],
+            plan["control"].get("uniq", ""),
+            pad_file,
+            display=display,
+        )
+
+    def _bring_up(self, index: int, wait_port: bool) -> None:
+        if self.cancel:
+            return
+        with self.lock:
+            plan = self.plans[index]
+        number = plan["number"]
+        self._log(f"Starting P{number}...")
+        proc = self._spawn(plan, hires=self.hires_ok)
+        if self.cancel:
+            stop_one(proc)
+            return
+        with self.lock:
+            self.processes[number] = proc
+        if CURRENT["id"] == "mm":
+            self._wait_for_profile_menu(proc, number)
+        if wait_port and not self.cancel:
+            self._wait_for_port(proc, number)
+        if self.cancel:
+            return
+        self._place(index, proc)
+        state = self._hires_state(plan, proc)
+        if state == "dead":
+            if self.cancel:
+                return
+            raise SystemExit(f"P{number} exited while loading.\n{self._log_tail(number)}")
+        if state != "hung":
+            return
+        self.hires_ok = False
+        stop_one(proc)
+        with self.lock:
+            if self.processes.get(number) is proc:
+                self.processes.pop(number, None)
+        if wait_port:
+            self._wait_port_closed()
+        if self.cancel:
+            return
+        self._log(f"Restarting P{number} without the HD cache...")
+        proc = self._spawn(plan, hires=False)
+        if self.cancel:
+            stop_one(proc)
+            return
+        with self.lock:
+            self.processes[number] = proc
+        if wait_port:
+            self._wait_for_port(proc, number)
+            if self.cancel:
+                return
+        self._place(index, proc)
+
+    def _hires_state(self, plan: dict, proc: subprocess.Popen) -> str:
+        if not self.hires_ok:
+            return "ready"
+        htc = player_htc(plan["number"])
+        if not htc.exists():
+            return "ready"
+        return wait_for_hires_idle(proc, f"P{plan['number']}", htc.stat().st_size)
+
+    def _start_hold_watch(self) -> None:
+        if CURRENT["id"] != "mm":
+            return
+        if self.hold_watch is not None:
+            self.hold_watch.close()
+        self.hold_watch = mm_share.StartHoldWatch(
+            hid_uniq,
+            self._assigned_pads,
+            self.add_player,
+            self.drop_player,
+            self._log,
+        )
+        self.hold_watch.start()
+
+    def _assigned_pads(self) -> dict[str, int]:
+        mapping = {}
+        with self.lock:
+            for plan in self.plans:
+                number = plan["number"]
+                proc = self.processes.get(number)
+                if proc is None or proc.poll() is not None:
+                    continue
+                uniq = (read_pad_file(number) or plan["control"].get("uniq") or "").lower()
+                if uniq:
+                    mapping[uniq] = number
+        return mapping
+
+    def _plan_for(self, number: int, uniq: str) -> dict:
+        control = {
+            "number": number,
+            "kind": "pad",
+            "device": -1,
+            "name": "Pro Controller",
+            "uniq": uniq,
+            "plugged": bool(uniq),
+            "help": f"Pro Controller {number}",
+            "buttons": PRO_BUTTONS,
+        }
+        title = f"{CURRENT['prefix']}-P{number}"
+        return {
+            "number": number,
+            "control": control,
+            "title": title,
+            "mute": number != 1,
+        }
+
+    def _remove_plan(self, number: int) -> None:
+        with self.lock:
+            for index, plan in enumerate(self.plans):
+                if plan["number"] == number:
+                    self.plans.pop(index)
+                    self.slots.pop(index)
+                    break
+            self.count = len(self.plans)
+
+    def _relayout(self) -> str:
+        with self.lock:
+            _, _, geometry, aspect, layout = self._layout(len(self.plans))
+            ordered = sorted(zip(self.plans, self.slots), key=lambda pair: pair[0]["number"])
+            for (plan, slot), (x, y, w, h) in zip(ordered, geometry):
+                rect = {"x": x, "y": y, "w": w, "h": h}
+                plan.update(rect, aspect=aspect)
+                slot.update(rect)
+        return layout
+
+    def _open_player_cover(self, slot: dict, visible_slots: list[dict]) -> tuple[dict, str]:
+        rect = {key: slot[key] for key in ("x", "y", "w", "h")}
+        rect["name"] = self.desktop_screen["name"]
+        title = f"MMCOOP-Player-Cover-{os.getpid()}"
+        cover = dict(rect, title=title, pids=[])
+        # Install placement before the cover maps so its first visible
+        # position is the intended pane.
+        token = tile_slots(visible_slots, cover)
+        proc = subprocess.Popen(
+            [sys.executable, mm_share.__file__, json.dumps(rect), title],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        self._join_cover = proc
+        if not select.select([proc.stdout], [], [], 2)[0] or proc.stdout.readline() != b"painted\n":
+            raise RuntimeError("the blackout window did not paint")
+        return dict(cover, pids=[proc.pid]), token
+
+    def _open_shared_cover(self, number: int, slot: dict) -> str:
+        rect = {key: slot[key] for key in ("x", "y", "w", "h")}
+        rect["name"] = ""
+        title = f"MMCOOP-COVER-P{number}-{time.monotonic_ns()}"
+        env = os.environ.copy()
+        env["QT_QPA_PLATFORM"] = "xcb"
+        env["DISPLAY"] = self.share.display
+        proc = subprocess.Popen(
+            [sys.executable, mm_share.__file__, json.dumps(rect), title],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        self._join_cover = proc
+        if not select.select([proc.stdout], [], [], 2)[0] or proc.stdout.readline() != b"painted\n":
+            raise RuntimeError("the shared blackout pane did not paint")
+        return title
+
+    def _close_join_cover(self) -> None:
+        proc = self._join_cover
+        self._join_cover = None
+        if proc is not None:
+            proc.stdin.close()
+            proc.stdout.close()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    def _wait_for_join(self, token, deadline, host, guest=None) -> None:
+        placed = token is None
+        previous_connection = None
+        while not self.cancel and time.monotonic() < deadline:
+            if host.poll() is not None:
+                raise RuntimeError("the lobby host exited")
+            if self._join_cover is not None and self._join_cover.poll() is not None:
+                raise RuntimeError("the blackout window exited")
+            if guest is not None and guest.poll() is not None:
+                raise RuntimeError(f"the guest exited with status {guest.returncode}")
+            if self.share is not None and not self.share.alive():
+                raise RuntimeError("the shared window closed")
+            if not placed:
+                placed = self.share.ready(token) if self._nested() else layout_applied(token)
+            if placed:
+                if guest is None:
+                    return
+                connection = lobby_connection(host.pid, guest.pid, PORT)
+                if connection is not None and connection == previous_connection:
+                    return
+                previous_connection = connection
+            time.sleep(0.25)
+        if self.cancel:
+            raise RuntimeError("the session is stopping")
+        step = "the KWin window layout" if not placed else "the guest lobby connection"
+        raise RuntimeError(f"timed out waiting for {step}")
+
+    def add_player(self, uniq: str) -> None:
+        uniq = (uniq or "").strip().lower()
+        if not uniq:
+            return
+        with self._changing:
+            if self.cancel:
+                return
+            with self.lock:
+                host = self.processes.get(1)
+                alive = {n for n, proc in self.processes.items() if proc.poll() is None}
+                dead = set(self.processes) - alive
+                stale = [plan["number"] for plan in self.plans if plan["number"] not in alive]
+            if host is None or 1 not in alive or uniq in self._assigned_pads():
+                return
+            number = next((n for n in range(2, 5) if n not in alive), None)
+            if number is None:
+                self._log("Four players are already in.")
+                return
+            self._sync_window_mode()
+            for old_number in stale:
+                if old_number in dead:
+                    self.stop_player(old_number)
+                self._remove_plan(old_number)
+            self._relayout()
+
+            deadline = time.monotonic() + 30
+            cover = None
+            try:
+                plan = self._plan_for(number, uniq)
+                with self.lock:
+                    self.plans.append(plan)
+                    self.slots.append({"title": plan["title"], "pids": []})
+                    self.count = len(self.plans)
+                    index = self.count - 1
+                layout = self._relayout()
+                self._log(f"P{number} is joining ({layout}).")
+                if self.shared_window and self._nested():
+                    cover_title = self._open_shared_cover(number, self.slots[index])
+                    self._wait_for_join("cover " + cover_title, min(deadline, time.monotonic() + 5), host)
+                elif self.desktop_screen is not None:
+                    with self.lock:
+                        new_slot = dict(self.slots[index])
+                        existing_slots = [dict(slot) for i, slot in enumerate(self.slots) if i != index]
+                    cover, token = self._open_player_cover(new_slot, existing_slots)
+                    self._wait_for_join(token, min(deadline, time.monotonic() + 5), host)
+                # _spawn prefers the pad file to the in-memory assignment.
+                write_pad_file(number, uniq)
+                self._bring_up(index, wait_port=False)
+                with self.lock:
+                    guest = self.processes.get(number)
+                if guest is None:
+                    raise RuntimeError("the guest did not start")
+                if self.shared_window and self._nested():
+                    token = f"game {guest.pid}"
+                else:
+                    token = self._desktop_layout(cover) if cover else None
+                self._wait_for_join(token, deadline, host, guest)
+                self._log(self._ready_message())
+            except (Exception, SystemExit) as error:
+                self._log(f"Could not add P{number}: {error}")
+                with self.lock:
+                    guest_started = number in self.processes
+                if guest_started:
+                    self._log(self._log_tail(number))
+                try:
+                    self.stop_player(number)
+                finally:
+                    self._remove_plan(number)
+                    self._relayout()
+            finally:
+                self._close_join_cover()
+                if not self.cancel:
+                    self._tile()
+
+    def drop_player(self, number: int) -> None:
+        if number <= 1:
+            return
+        with self._changing:
+            if self.cancel:
+                return
+            self._drop_player(number)
+
+    def _drop_player(self, number: int) -> None:
+        self._sync_window_mode()
+        with self.lock:
+            host = self.processes.get(1)
+            guest = self.processes.get(number)
+            departing = next((
+                dict(slot) for plan, slot in zip(self.plans, self.slots)
+                if plan["number"] == number
+            ), None)
+            mapped_slots = [
+                dict(slot) for plan, slot in zip(self.plans, self.slots)
+                if (proc := self.processes.get(plan["number"])) is not None and proc.poll() is None
+            ]
+        if guest is None:
+            return
+        self._log(f"P{number} is leaving.")
+        cover = None
+        if departing and host is not None and host.poll() is None:
+            deadline = time.monotonic() + 5
+            try:
+                if self.shared_window and self._nested() and self.share.alive():
+                    cover_title = self._open_shared_cover(number, departing)
+                    self._wait_for_join("cover " + cover_title, deadline, host)
+                    time.sleep(0.25)
+                elif self.desktop_screen is not None:
+                    cover, token = self._open_player_cover(departing, mapped_slots)
+                    self._wait_for_join(token, deadline, host)
+                    time.sleep(0.25)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                self._log(f"Could not show the drop blackout: {error}")
+        try:
+            self.stop_player(number)
+            self._remove_plan(number)
+            self._relayout()
+            if cover and not self.cancel:
+                token = self._desktop_layout(cover)
+                self._wait_for_join(token, time.monotonic() + 5, host)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            self._log(f"Could not finish the drop transition: {error}")
+        finally:
+            self._close_join_cover()
+            if not self.cancel:
+                self._tile()
+        self._log(self._ready_message())
+
+    def desktop_session_alive(self) -> bool:
+        """Handle desktop window closes even when they bypass the pad watcher."""
+        with self.lock:
+            host = self.processes.get(1)
+        if host is None or host.poll() is not None:
+            return False
+        if self._changing.acquire(blocking=False):
+            try:
+                with self.lock:
+                    exited = [n for n, proc in self.processes.items() if n > 1 and proc.poll() is not None]
+                for number in exited:
+                    self._drop_player(number)
+            finally:
+                self._changing.release()
+        return True
+
+    def share_alive(self) -> bool:
+        return self.share is None or self.share.alive()
+
+
+def main() -> None:
+    launch_games = "--no-launch" not in sys.argv
+    if "--four" in sys.argv:
+        count = 4
+    elif "--two" in sys.argv:
+        count = 2
+    elif "--three" in sys.argv:
+        count = 3
+    else:
+        count = 1
+    if "--oot" in sys.argv:
+        raise SystemExit("This launcher only starts Majora's Mask.")
+    game = "mm"
+    session = Session(shared_window="--shared-window" in sys.argv)
+
+    def on_terminate(_signum, _frame):
+        session.cancel = True
+
+    signal.signal(signal.SIGTERM, on_terminate)
+    try:
+        if not launch_games:
+            session.prepare(count, game)
+            session._log(f"Prepared {count} player directories.")
+            return
+        session.start(count, game)
+        while not session.cancel and session.share_alive() and session.desktop_session_alive():
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nStopping players...", flush=True)
+    except SystemExit as error:
+        text = str(error).strip() or "Majora's Mask did not start."
+        print(text, flush=True)
+        if shutil.which("kdialog"):
+            subprocess.run(["kdialog", "--title", "Majora's Mask", "--error", text], check=False)
+        raise
+    finally:
+        if launch_games:
+            session.stop_all()
+
+
+if __name__ == "__main__":
+    main()

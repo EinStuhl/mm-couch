@@ -1,0 +1,23 @@
+{
+  "name": "Spongebob",
+  "version": "1.0.0",
+  "description": "",
+  "main": "zzplayas.js",
+  "author": "Psi-Hate",
+  "credits": "",
+  "license": "GPL-3.0",
+  "core": ["OcarinaofTime", "MajorasMask"],
+  "zzplayas": {
+    "OcarinaOfTime": {
+      "adult_model": "",
+      "child_model": "Spongebob_Child_zzplayas.zobj",
+      "anim_file": "",
+      "adult_icon": "",
+      "child_icon": ""
+    },
+    "MajorasMask": {
+      "child_model": "Spongebob_Child_zzplayas-mm.zobj",
+      "anim_file": ""
+    }
+  }
+}

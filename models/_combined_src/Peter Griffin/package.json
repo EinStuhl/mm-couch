@@ -1,0 +1,49 @@
+{
+  "name": "Peter Griffin Adult/Child",
+  "version": "1.1.0",
+  "description": "",
+  "main": "zzplayas.js",
+  "author": "Zalfur",
+  "credits": "",
+  "license": "GPL-3.0",
+  "core": [
+    "OcarinaofTime",
+    "MajorasMask"
+  ],
+  "compression": "zip",
+  "zzplayas": {
+    "OOT": {
+      "adult_model": [
+        {
+          "file": "Adult_Peter_OOT.zobj",
+          "name": "Peter Griffin"
+        }
+      ],
+      "child_model": [
+        {
+          "file": "Child_Peter_OOT.zobj",
+          "name": "Peter Griffin"
+        }
+      ],
+      "anim_file": {
+        "file": "",
+        "name": ""
+      },
+      "colors": {
+        "kokiri": "",
+        "goron": "",
+        "zora": "",
+        "silver": "",
+        "golden": ""
+      },
+      "oot_script": "ootscript.js",
+      "options": {
+        "applyAnimBankOnEquip": false,
+        "applySoundOnEquip": true
+      }
+    },
+    "MM": {
+      "child_model": []
+    }
+  }
+}

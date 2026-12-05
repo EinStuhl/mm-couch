@@ -1,0 +1,32 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.MMOnlineEvents = void 0;
+var MMOnlineEvents;
+(function (MMOnlineEvents) {
+    MMOnlineEvents["PLAYER_PUPPET_PRESPAWN"] = "MMOnline:onPlayerPuppetPreSpawned";
+    MMOnlineEvents["PLAYER_PUPPET_SPAWNED"] = "MMOnline:onPlayerPuppetSpawned";
+    MMOnlineEvents["PLAYER_PUPPET_DESPAWNED"] = "MMOnline:onPlayerPuppetDespawned";
+    MMOnlineEvents["SERVER_PLAYER_CHANGED_SCENES"] = "MMOnline:onServerPlayerChangedScenes";
+    MMOnlineEvents["CLIENT_REMOTE_PLAYER_CHANGED_SCENES"] = "MMOnline:onRemotePlayerChangedScenes";
+    MMOnlineEvents["GAINED_HEART_CONTAINER"] = "MMOnline:GainedHeartContainer";
+    MMOnlineEvents["GAINED_PIECE_OF_HEART"] = "MMOnline:GainedPieceOfHeart";
+    MMOnlineEvents["MAGIC_METER_INCREASED"] = "MMOnline:GainedMagicMeter";
+    MMOnlineEvents["CUSTOM_MODEL_APPLIED_ADULT"] = "MMOnline:ApplyCustomModelAdult";
+    MMOnlineEvents["CUSTOM_MODEL_APPLIED_CHILD"] = "MMOnline:ApplyCustomModelChild";
+    MMOnlineEvents["CUSTOM_MODEL_APPLIED_ANIMATIONS"] = "MMOnline:ApplyCustomAnims";
+    MMOnlineEvents["CUSTOM_MODEL_APPLIED_ICON_ADULT"] = "MMOnline:ApplyCustomIconAdult";
+    MMOnlineEvents["CUSTOM_MODEL_APPLIED_ICON_CHILD"] = "MMOnline:ApplyCustomIconChild";
+    MMOnlineEvents["CUSTOM_MODEL_APPLIED_EQUIPMENT"] = "MMOnline:ApplyCustomEquipment";
+    MMOnlineEvents["CUSTOM_MODEL_APPLIED_ADULT_MATRIX_SWORD_BACK"] = "MMOnline:CUSTOM_MODEL_APPLIED_ADULT_MATRIX_SWORD_BACK";
+    MMOnlineEvents["CUSTOM_MODEL_APPLIED_ADULT_MATRIX_SHIELD_BACK"] = "MMOnline:CUSTOM_MODEL_APPLIED_ADULT_MATRIX_MATRIX_SHIELD_BACK";
+    MMOnlineEvents["CUSTOM_MODEL_APPLIED_CHILD_MATRIX_SWORD_BACK"] = "MMOnline:CUSTOM_MODEL_APPLIED_CHILD_MATRIX_SWORD_BACK";
+    MMOnlineEvents["CUSTOM_MODEL_APPLIED_CHILD_MATRIX_SHIELD_BACK"] = "MMOnline:CUSTOM_MODEL_APPLIED_CHILD_MATRIX_SHIELD_BACK";
+    MMOnlineEvents["CUSTOM_MODEL_APPLIED_CHILD_MATRIX_ITEM_SHIELD"] = "MMOnline:CUSTOM_MODEL_APPLIED_CHILD_MATRIX_ITEM_SHIELD";
+    MMOnlineEvents["ON_INVENTORY_UPDATE"] = "MMOnline:OnInventoryUpdate";
+    MMOnlineEvents["ON_EXTERNAL_ACTOR_SYNC_LOAD"] = "MMOnline:OnExternalActorSyncLoad";
+    MMOnlineEvents["ON_REGISTER_EMOTE"] = "MMOnline:OnRegisterEmote";
+    MMOnlineEvents["ON_PLAYER_TIME_UPDATE"] = "MMOnline:OnPlayerTimeUpdate";
+    MMOnlineEvents["CUSTOM_MODEL_OVERRIDE_ADULT"] = "MMOnline:OverrideCustomModelAdult";
+    MMOnlineEvents["CUSTOM_MODEL_OVERRIDE_CHILD"] = "MMOnline:OverrideCustomModelChild";
+})(MMOnlineEvents = exports.MMOnlineEvents || (exports.MMOnlineEvents = {}));
+//# sourceMappingURL=MMOAPI.js.map

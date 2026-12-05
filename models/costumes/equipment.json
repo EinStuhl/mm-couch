@@ -1,0 +1,90 @@
+[
+  {
+    "id": "claymore",
+    "name": "Claymore",
+    "kind": "sword",
+    "offsets": [
+      26560,
+      23584
+    ]
+  },
+  {
+    "id": "connie-wand",
+    "name": "Connie's Wand",
+    "kind": "sword",
+    "offsets": [
+      18792,
+      17952
+    ]
+  },
+  {
+    "id": "goddess-sword",
+    "name": "Goddess Sword",
+    "kind": "sword",
+    "offsets": [
+      14872,
+      13552
+    ]
+  },
+  {
+    "id": "goddess-biggoron",
+    "name": "Goddess Biggoron",
+    "kind": "sword",
+    "offsets": [
+      33376,
+      32064
+    ]
+  },
+  {
+    "id": "gram",
+    "name": "Gram",
+    "kind": "sword",
+    "offsets": [
+      13024,
+      11792
+    ]
+  },
+  {
+    "id": "mm3d-gilded",
+    "name": "MM3D Gilded Sword",
+    "kind": "sword",
+    "offsets": [
+      16480,
+      15160
+    ]
+  },
+  {
+    "id": "soul-calibur",
+    "name": "Soul Calibur",
+    "kind": "sword",
+    "offsets": [
+      18264,
+      15976
+    ]
+  },
+  {
+    "id": "umbrella",
+    "name": "Umbrella",
+    "kind": "sword",
+    "offsets": [
+      9680,
+      18792
+    ]
+  },
+  {
+    "id": "soul-calibur-shield",
+    "name": "Soul Calibur Shield",
+    "kind": "shield",
+    "offsets": [
+      8112
+    ]
+  },
+  {
+    "id": "open-umbrella",
+    "name": "Open Umbrella",
+    "kind": "shield",
+    "offsets": [
+      15648
+    ]
+  }
+]

@@ -1,0 +1,13 @@
+src/
+rom/
+sessions/
+logs/
+profiles/
+lobby.json
+pad-reconnect.so
+__pycache__/
+*.pyc
+*.o2r
+*.elf
+*.z64
+*.n64

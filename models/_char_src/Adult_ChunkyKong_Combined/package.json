@@ -1,0 +1,23 @@
+{
+  "name": "Adult_ChunkyKong_Combined",
+  "version": "1.0.0",
+  "description": "",
+  "main": "zzplayas.js",
+  "author": "Unesag",
+  "credits": "",
+  "license": "GPL-3.0",
+  "core": ["OcarinaofTime", "MajorasMask"],
+  "zzplayas": {
+    "OcarinaOfTime": {
+      "adult_model": "zzplayas_ChunkyKongOoT.zobj",
+      "child_model": "",
+      "anim_file": "",
+      "adult_icon": "",
+      "child_icon": ""
+    },
+    "MajorasMask": {
+      "child_model": "zzplayas_ChunkyKongMM.zobj",
+      "anim_file": ""
+    }
+  }
+}

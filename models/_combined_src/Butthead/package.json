@@ -1,0 +1,54 @@
+{
+  "name": "Butthead",
+  "version": "1.0.0",
+  "description": "Butthead comissioned by Gazpacho",
+  "main": "zzplayas.js",
+  "author": "Ikey Ilex",
+  "credits": "Thanks to the Modloader 64 community for making this possible!",
+  "license": "GPL-3.0",
+  "core": [
+    "OcarinaofTime",
+    "MajorasMask"
+  ],
+  "compression": "zip",
+  "zzplayas": {
+    "OOT": {
+      "adult_model": [
+        {
+          "file": "Butthead_OOTA_PlayAs.zobj",
+          "name": "Butthead"
+        }
+      ],
+      "child_model": [
+        {
+          "file": "Butthead_OOTY_PlayAs.zobj",
+          "name": "Butthead"
+        }
+      ],
+      "anim_file": {
+        "file": "",
+        "name": ""
+      },
+      "colors": {
+        "kokiri": "",
+        "goron": "",
+        "zora": "",
+        "silver": "",
+        "golden": ""
+      },
+      "oot_script": "ootscript.js",
+      "options": {
+        "applyAnimBankOnEquip": false,
+        "applySoundOnEquip": false
+      }
+    },
+    "MM": {
+      "child_model": [
+        {
+          "file": "Butthead_MMY_PlayAs.zobj",
+          "name": "Butthead"
+        }
+      ]
+    }
+  }
+}
