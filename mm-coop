@@ -12,8 +12,11 @@ one player without taking the others down.
 """
 
 import ctypes
-import fcntl
 import mmap
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import json
 import os
 import re
@@ -49,9 +52,25 @@ PAD_RECONNECT_SO = LAUNCHER_DIR / "pad-reconnect.so"
 PAD_SHM_H = LAUNCHER_DIR / "pad-shm.h"
 LOBBY_FILE = LAUNCHER_DIR / "lobby.json"
 LOG_DIR = LAUNCHER_DIR / "logs"
-# src/ is the 2 Ship tree fetch-2ship.sh downloads and builds. It is not part of this repo.
+# src/ is the 2 Ship tree fetch-2ship.py downloads and builds. It is not part of this repo.
 SHIP_DIR = LAUNCHER_DIR / "src"
-SHIP_COOP_ELF = SHIP_DIR / "build-cmake" / "mm" / "2s2h.elf"
+
+
+def default_ship_binary() -> Path:
+    mm = SHIP_DIR / "build-cmake" / "mm"
+    if sys.platform == "win32":
+        names = (mm / "2s2h.exe", mm / "Release" / "2s2h.exe", mm / "RelWithDebInfo" / "2s2h.exe")
+    elif sys.platform == "darwin":
+        names = (mm / "2s2h-macos",)
+    else:
+        names = (mm / "2s2h.elf",)
+    for path in names:
+        if path.is_file():
+            return path
+    return names[0]
+
+
+SHIP_COOP_ELF = default_ship_binary()
 SHIP_STOCK_ELF = SHIP_COOP_ELF
 SHIP_O2R = SHIP_DIR / "mm" / "2ship.o2r"
 SHIP_MM_O2R = SHIP_DIR / "mm" / "mm.o2r"
@@ -242,6 +261,9 @@ def _newer_than(path: Path, *sources: Path) -> bool:
 
 
 def ensure_pad_reconnect() -> None:
+    # The .so is a Linux LD_PRELOAD filter. Other systems start the seats without it.
+    if sys.platform != "linux":
+        return
     if not PAD_RECONNECT_SRC.exists():
         raise SystemExit(f"Missing {PAD_RECONNECT_SRC}")
     if _newer_than(PAD_RECONNECT_SO, PAD_RECONNECT_SRC, PAD_SHM_H):
@@ -1003,7 +1025,7 @@ def require_profile_build() -> None:
             with mmap.mmap(executable.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
                 if mapped.find(b"MM_PROFILE_SWORD") != -1:
                     return
-    raise SystemExit("The couch build is missing. From this folder, run ./fetch-2ship.sh")
+    raise SystemExit("The couch build is missing. From this folder, run: python fetch-2ship.py")
 
 
 def write_ship_player(number: int, password: str, width: int, height: int, x: int, y: int, nested: bool = False, fullscreen: bool = False) -> Path:
@@ -1778,7 +1800,11 @@ class Session:
             SESSION.mkdir(parents=True, exist_ok=True)
             lock_file = (SESSION / ".launcher.lock").open("a")
             try:
-                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if fcntl is not None:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    import msvcrt
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError:
                 lock_file.close()
                 raise SystemExit("Another Majora's Mask session is already running.")
