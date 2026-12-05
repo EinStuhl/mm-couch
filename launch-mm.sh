@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Desktop icon. Logs failures and shows a dialog so a silent Python exit
 # is not mistaken for the icon doing nothing.
-set -u
+set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG="$ROOT/logs/launcher.log"
 mkdir -p "$ROOT/logs"
@@ -21,7 +21,7 @@ alert() {
 }
 
 cd "$ROOT"
-if ! python3 "$ROOT/mm-coop" --one --shared-window >>"$LOG" 2>&1; then
+if ! python3 "$ROOT/mm-coop" --one --shared-window 2>&1 | tee -a "$LOG"; then
     tail=$(tail -n 20 "$LOG" 2>/dev/null || true)
     alert "Majora's Mask did not start.
 

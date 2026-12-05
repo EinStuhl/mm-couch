@@ -1,6 +1,8 @@
 # Contributing
 
-This is local couch co-op. The host binds to `127.0.0.1`. Pull requests that open a public port, add matchmaking, or add internet play will be closed.
+To play, run the launcher and choose your ROM. This page is for changing the code.
+
+Play stays in the room. The game listens on this computer only. A change that opens it to the internet will be closed.
 
 One process per player. Do not merge the four games into one process. Enemies and bosses run their own AI on each screen. Health and death are shared. Controllers go through `pad-reconnect.c` with `LD_PRELOAD`.
 

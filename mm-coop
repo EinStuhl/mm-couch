@@ -2534,6 +2534,8 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, on_terminate)
     try:
+        import build_game
+        build_game.prepare()
         if not launch_games:
             session.prepare(count, game)
             session._log(f"Prepared {count} player directories.")

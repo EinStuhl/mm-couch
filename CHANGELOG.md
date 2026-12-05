@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+Run the launcher and choose your ROM. The first time builds the game. The next time it starts.
+
 ## 1.0.1
 
 The build and the four-seat session run on Windows, macOS, and Linux. `fetch-2ship.py` is the build. The KWin window, desktop entry, and controller filter stay Linux seat tools.
