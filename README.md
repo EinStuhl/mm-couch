@@ -1,14 +1,18 @@
 # Majora's Mask Couch
 
-Four people on one couch, one machine, one copy of Majora's Mask.
+People on one couch, playing one copy of Majora's Mask.
 
-You bring your own ROM. This download does not include the game.
+You bring your own ROM. This download does not include the game. The game is Nintendo's. All credit belongs to Nintendo.
 
 ## Couch co-op only
 
-This is for people in the same room. The seats talk to each other on that one computer and nowhere else.
+The people playing are on the same couch.
 
-Playing this online breaks the ethical rule of the project. That means port forwarding, a virtual LAN, a relay, a rented server, or sending the game to a friend who is not in the room. The ROM stays at home. This project is not a way to play Majora's Mask over the internet, and it will not grow one.
+More players on a real local network, in that same place, are welcome. Raising the player count is easy.
+
+Two people who are not on the same couch break the ethical rule and the legal rule. Those two rules are a deadlock by design. A forwarded port, a virtual LAN, a relay, a rented server, or a friend somewhere else does not get past either one.
+
+I condemn anyone who profits from this.
 
 ## Play
 

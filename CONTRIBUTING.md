@@ -2,7 +2,9 @@
 
 To play, run the launcher and choose your ROM. This page is for changing the code.
 
-This is same-room couch co-op. The seats talk only to `127.0.0.1` on the machine they are running on. Playing it online breaks the ethical rule of the project: port forwarding, a virtual LAN, a relay, or a server for someone who is not in the room. A change that does any of that will be closed.
+The players are on the same couch. Raising the player count for a real local network in that same place is welcome, and it is a small change. `MM_COOP_SLOTS` in `MmCoop.h` is the seat count.
+
+Two people who are not on the same couch break the ethical rule and the legal rule. Those rules are a deadlock by design. A change that carries the game off the couch, or that anyone profits from, will be closed. The game is Nintendo's. All credit belongs to Nintendo.
 
 One process per player. Do not merge the four games into one process. Enemies and bosses run their own AI on each screen. Health and death are shared. Controllers go through `pad-reconnect.c` with `LD_PRELOAD`.
 
