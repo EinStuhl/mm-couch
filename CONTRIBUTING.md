@@ -2,7 +2,7 @@
 
 To play, run the launcher and choose your ROM. This page is for changing the code.
 
-Play stays in the room. The game listens on this computer only. A change that opens it to the internet will be closed.
+This is same-room couch co-op. The seats talk only to `127.0.0.1` on the machine they are running on. Playing it online breaks the ethical rule of the project: port forwarding, a virtual LAN, a relay, or a server for someone who is not in the room. A change that does any of that will be closed.
 
 One process per player. Do not merge the four games into one process. Enemies and bosses run their own AI on each screen. Health and death are shared. Controllers go through `pad-reconnect.c` with `LD_PRELOAD`.
 
